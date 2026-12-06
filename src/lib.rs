@@ -1,0 +1,521 @@
+//! builder — Paced region-editing commands as a guest: the selection wand
+//! (`//wand`, left click position 1, right click position 2), `//pos1`, `//pos2`,
+//! `//sel`, `//size`, `//set`, `//replace`, `//copy`, `//cut`, `//paste [-a]`,
+//! `//rotate`, `//undo`, `//redo` and `//schem save|load|list`.
+//!
+//! The host's `region-jobs` queue paces every write, and it keeps each player's
+//! clipboard and undo history. This guest keeps the selections, parses the
+//! pattern/mask syntax, reads the schematic files and formats the messages (a job's
+//! outcome arrives as `region-job-finished`).
+//!
+//! Permissions: each command's `worldedit.*` node reads as an explicit permission
+//! verdict first, then the operator level (`>= 2`).
+//! Config: `plugins/builder/config.yml` (`wand_item`, `max_blocks`).
+
+mod bindings;
+mod pattern;
+mod schem;
+
+use std::collections::BTreeMap;
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+
+use bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
+use bindings::beichenmc::plugin::events::{
+    self, Event, EventKind, InteractAction, PlayerInteractEvent, RegionJobFinishedEvent,
+};
+use bindings::beichenmc::plugin::region_jobs::{
+    self, ClipboardVolume, CopyOp, FillOp, JobKind, PasteOp, RegionOp, ReplaceOp,
+};
+use bindings::beichenmc::plugin::types::{BlockPos, ChatTarget, Priority};
+use bindings::beichenmc::plugin::{inventory, log, player, server, storage};
+use bindings::Guest;
+
+const CONFIG_FILE: &str = "config.yml";
+
+const NODE_WAND: &str = "worldedit.wand";
+const NODE_SELECT: &str = "worldedit.selection.pos";
+const NODE_SIZE: &str = "worldedit.selection.size";
+const NODE_REGION_SET: &str = "worldedit.region.set";
+const NODE_REGION_REPLACE: &str = "worldedit.region.replace";
+const NODE_CLIP_COPY: &str = "worldedit.clipboard.copy";
+const NODE_CLIP_CUT: &str = "worldedit.clipboard.cut";
+const NODE_CLIP_PASTE: &str = "worldedit.clipboard.paste";
+const NODE_CLIP_ROTATE: &str = "worldedit.clipboard.rotate";
+const NODES_UNDO: &[&str] = &["worldedit.history.undo", "worldedit.history.undo.self"];
+const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.self"];
+const NODES_SCHEM_SAVE: &[&str] = &["worldedit.schematic.save", "worldedit.clipboard.save"];
+const NODES_SCHEM_LOAD: &[&str] = &["worldedit.schematic.load", "worldedit.clipboard.load"];
+const NODE_SCHEM_LIST: &str = "worldedit.schematic.list";
+
+/// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
+/// is vanilla's, so the clipboard rotate is `//rotate`.
+const COMMANDS: [&str; 14] = [
+    "/wand", "/pos1", "/pos2", "/sel", "/size", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo",
+    "/redo", "/schem",
+];
+
+const DENIED: &str = "You don't have permission to do this.";
+const NO_PLAYER: &str = "Only players can use builder commands.";
+const NEED_SELECTION: &str = "Set both positions first (wand, //pos1 and //pos2).";
+const NOTHING_COPIED: &str = "Nothing copied yet (use //copy).";
+
+/// Selection wand item and per-selection block cap (`plugins/builder/config.yml`).
+#[derive(Deserialize, Clone)]
+#[serde(default)]
+struct Config {
+    /// Item that acts as the selection wand (`minecraft:wooden_axe`, or the bare name).
+    wand_item: String,
+    /// Most blocks one selection may cover (`worldedit.max_blocks`).
+    max_blocks: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { wand_item: "minecraft:wooden_axe".into(), max_blocks: 4_000_000 }
+    }
+}
+
+/// A block position (the host's `block-pos`, as the guest uses it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pos {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+impl Pos {
+    fn wit(self) -> BlockPos {
+        BlockPos { x: self.x, y: self.y, z: self.z }
+    }
+}
+
+/// One player's selection positions, in one world.
+#[derive(Default)]
+struct Selection {
+    world: Option<String>,
+    pos1: Option<Pos>,
+    pos2: Option<Pos>,
+}
+
+struct State {
+    config: Config,
+    /// Selections by player uuid.
+    selections: BTreeMap<String, Selection>,
+}
+
+/// Never held across a host call: a host call can re-enter the guest (a job
+/// finishes, an event fires), and this mutex is not reentrant.
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = STATE.lock();
+    let state = guard.get_or_insert_with(|| State { config: Config::default(), selections: BTreeMap::new() });
+    f(state)
+}
+
+fn config() -> Config {
+    with_state(|s| s.config.clone())
+}
+
+/// `minecraft:` is implied for a bare item name.
+fn wand_name(configured: &str) -> String {
+    if configured.contains(':') { configured.to_string() } else { format!("minecraft:{configured}") }
+}
+
+/// `worldedit.*` for `uuid`: an explicit verdict wins, else the operator level
+/// (`>= 2`), which is what applies when no permissions plugin is active.
+fn allowed(uuid: &str, node: &str) -> bool {
+    match player::explicit_permission(uuid, node) {
+        Some(verdict) => verdict,
+        None => player::op_level(uuid) >= 2,
+    }
+}
+
+fn require(uuid: &str, node: &str) -> Result<(), String> {
+    if allowed(uuid, node) { Ok(()) } else { Err(DENIED.into()) }
+}
+
+fn require_any(uuid: &str, nodes: &[&str]) -> Result<(), String> {
+    if nodes.iter().any(|node| allowed(uuid, node)) { Ok(()) } else { Err(DENIED.into()) }
+}
+
+/// The calling player's uuid. Console and RCON cannot use builder commands.
+fn caller(sender: &CommandSender) -> Result<String, String> {
+    match (&sender.kind, &sender.player) {
+        (SenderKind::Player, Some(uuid)) => Ok(uuid.clone()),
+        _ => Err(NO_PLAYER.into()),
+    }
+}
+
+/// A chat line to one player, or to the console (a console line inside a command
+/// call becomes the command's output). The host takes JSON text components.
+fn reply(to: Option<&str>, text: &str) {
+    let target = match to {
+        Some(uuid) => ChatTarget::Player(uuid.to_string()),
+        None => ChatTarget::Console,
+    };
+    let json = serde_json::json!({ "text": text }).to_string();
+    server::send_chat(&target, &json);
+}
+
+/// The player's feet block and world (`player.position`, `player.world-of`).
+fn here(uuid: &str) -> Result<(Pos, String), String> {
+    let loc = player::position(uuid).ok_or("Player not found.")?;
+    let pos = Pos {
+        x: loc.pos.x.floor() as i32,
+        y: loc.pos.y.floor() as i32,
+        z: loc.pos.z.floor() as i32,
+    };
+    Ok((pos, loc.world))
+}
+
+/// `(min, max)` of two corners, in any order.
+fn corners(a: Pos, b: Pos) -> (Pos, Pos) {
+    (
+        Pos { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) },
+        Pos { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) },
+    )
+}
+
+/// Block count of the inclusive box `min..=max`.
+fn volume(min: Pos, max: Pos) -> u64 {
+    // i64 extents, saturating u64 product (audit BMC-09a): corners spanning
+    // the i32 range wrapped the extent negative and the volume down to a small
+    // value, sliding under the selection cap; a saturated volume always reads
+    // over any cap instead.
+    [max.x as i64 - min.x as i64 + 1, max.y as i64 - min.y as i64 + 1, max.z as i64 - min.z as i64 + 1]
+        .iter()
+        .try_fold(1u64, |v, d| v.checked_mul(*d as u64))
+        .unwrap_or(u64::MAX)
+}
+
+/// Record one selection point. A point in another world starts a new selection.
+/// Returns the chat line for the player.
+fn set_point(uuid: &str, world: &str, first: bool, pos: Pos) -> String {
+    let (count, which) = with_state(|s| {
+        let sel = s.selections.entry(uuid.to_string()).or_default();
+        if sel.world.as_deref() != Some(world) {
+            sel.pos1 = None;
+            sel.pos2 = None;
+            sel.world = Some(world.to_string());
+        }
+        if first {
+            sel.pos1 = Some(pos);
+        } else {
+            sel.pos2 = Some(pos);
+        }
+        let count = match (sel.pos1, sel.pos2) {
+            (Some(a), Some(b)) => {
+                let (min, max) = corners(a, b);
+                format!(" ({} block(s) selected)", volume(min, max))
+            }
+            _ => String::new(),
+        };
+        (count, if first { "First" } else { "Second" })
+    });
+    format!("{which} position set to ({}, {}, {}){count}.", pos.x, pos.y, pos.z)
+}
+
+/// The player's selection in their current world, clamped by the cap. The
+/// build-height clamp is the host's (its refusal names the box).
+fn selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
+    let (_, world) = here(uuid)?;
+    let points = with_state(|s| {
+        s.selections.get(uuid).and_then(|sel| match (sel.pos1, sel.pos2, &sel.world) {
+            (Some(a), Some(b), Some(w)) => Some((w.clone(), a, b)),
+            _ => None,
+        })
+    });
+    let (sel_world, a, b) = points.ok_or(NEED_SELECTION)?;
+    if sel_world != world {
+        return Err("Your selection is in another world.".into());
+    }
+    let (min, max) = corners(a, b);
+    let n = volume(min, max);
+    let cap = config().max_blocks;
+    if n > cap {
+        return Err(format!("Too many blocks in selection: {n} (max {cap})."));
+    }
+    Ok((world, min, max))
+}
+
+fn submit(uuid: &str, world: &str, op: RegionOp) -> Result<(), String> {
+    region_jobs::submit(uuid, world, &op).map(|_| ())
+}
+
+fn cmd_wand(uuid: &str) -> Result<(), String> {
+    require(uuid, NODE_WAND)?;
+    let item = wand_name(&config().wand_item);
+    player::give_item(uuid, &item, 1).map_err(|e| format!("Cannot give the wand: {e}"))?;
+    reply(Some(uuid), "Wand given. Left click: position 1. Right click: position 2.");
+    Ok(())
+}
+
+fn cmd_pos(uuid: &str, first: bool) -> Result<(), String> {
+    require(uuid, NODE_SELECT)?;
+    let (pos, world) = here(uuid)?;
+    reply(Some(uuid), &set_point(uuid, &world, first, pos));
+    Ok(())
+}
+
+fn cmd_sel(uuid: &str) -> Result<(), String> {
+    require(uuid, NODE_SELECT)?;
+    with_state(|s| s.selections.remove(uuid));
+    reply(Some(uuid), "Selection cleared.");
+    Ok(())
+}
+
+fn cmd_size(uuid: &str) -> Result<(), String> {
+    require(uuid, NODE_SIZE)?;
+    let (a, b) = with_state(|s| {
+        let sel = s.selections.get(uuid)?;
+        Some((sel.pos1?, sel.pos2?))
+    })
+    .ok_or(NEED_SELECTION)?;
+    let (min, max) = corners(a, b);
+    let (w, h, l) = (max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1);
+    reply(Some(uuid), &format!("Selection: {w}x{h}x{l} ({} block(s)).", volume(min, max)));
+    Ok(())
+}
+
+fn cmd_set(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_SET)?;
+    let pattern = pattern::parse(args.first().ok_or("Usage: //set <pattern>")?)?;
+    let (world, min, max) = selection(uuid)?;
+    let n = volume(min, max);
+    submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern }))?;
+    reply(Some(uuid), &format!("Setting {n} block(s)..."));
+    Ok(())
+}
+
+fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_REPLACE)?;
+    let (Some(mask), Some(pattern)) = (args.first(), args.get(1)) else {
+        return Err("Usage: //replace <mask> <pattern>".into());
+    };
+    let mask = pattern::parse_mask(mask)?;
+    let pattern = pattern::parse(pattern)?;
+    let (world, min, max) = selection(uuid)?;
+    submit(uuid, &world, RegionOp::Replace(ReplaceOp { min: min.wit(), max: max.wit(), mask, pattern }))?;
+    reply(Some(uuid), "Replacing blocks...");
+    Ok(())
+}
+
+fn cmd_copy(uuid: &str, cut: bool) -> Result<(), String> {
+    require(uuid, if cut { NODE_CLIP_CUT } else { NODE_CLIP_COPY })?;
+    let (origin, _) = here(uuid)?;
+    let (world, min, max) = selection(uuid)?;
+    submit(uuid, &world, RegionOp::Copy(CopyOp { min: min.wit(), max: max.wit(), origin: origin.wit(), cut }))?;
+    reply(Some(uuid), if cut { "Cutting..." } else { "Copying..." });
+    Ok(())
+}
+
+fn cmd_paste(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_CLIP_PASTE)?;
+    let skip_air = args.first().is_some_and(|a| a == "-a");
+    let (at, world) = here(uuid)?;
+    submit(uuid, &world, RegionOp::Paste(PasteOp { at: at.wit(), skip_air }))?;
+    reply(Some(uuid), "Pasting...");
+    Ok(())
+}
+
+fn cmd_rotate(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_CLIP_ROTATE)?;
+    let turns: u8 = match args.first().map(String::as_str) {
+        Some("90") => 1,
+        Some("180") => 2,
+        Some("270") => 3,
+        _ => return Err("Usage: //rotate <90|180|270>".into()),
+    };
+    region_jobs::rotate_clipboard(uuid, turns)?;
+    reply(Some(uuid), &format!("Rotated the clipboard by {}°.", u32::from(turns) * 90));
+    Ok(())
+}
+
+fn cmd_history(uuid: &str, forward: bool) -> Result<(), String> {
+    require_any(uuid, if forward { NODES_REDO } else { NODES_UNDO })?;
+    let (_, world) = here(uuid)?;
+    submit(uuid, &world, if forward { RegionOp::Redo } else { RegionOp::Undo })?;
+    reply(Some(uuid), if forward { "Redoing..." } else { "Undoing..." });
+    Ok(())
+}
+
+fn cmd_schem(uuid: &str, args: &[String]) -> Result<(), String> {
+    let name = args.get(1);
+    match args.first().map(String::as_str) {
+        Some("save") => schem_save(uuid, name.ok_or("Usage: //schem save <name>")?),
+        Some("load") => schem_load(uuid, name.ok_or("Usage: //schem load <name>")?),
+        Some("list") => schem_list(uuid),
+        _ => Err("Usage: //schem <save|load|list> [name]".into()),
+    }
+}
+
+fn schem_save(uuid: &str, name: &str) -> Result<(), String> {
+    require_any(uuid, NODES_SCHEM_SAVE)?;
+    let path = schem::path_for(name)?;
+    let clip: ClipboardVolume = region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
+    let bytes = schem::encode(&clip)?;
+    storage::write_file(&path, &bytes)?;
+    reply(
+        Some(uuid),
+        &format!(
+            "Saved schematic '{name}' ({}x{}x{}, {} bytes).",
+            clip.width,
+            clip.height,
+            clip.length,
+            bytes.len()
+        ),
+    );
+    Ok(())
+}
+
+fn schem_load(uuid: &str, name: &str) -> Result<(), String> {
+    require_any(uuid, NODES_SCHEM_LOAD)?;
+    let path = schem::path_for(name)?;
+    let bytes = storage::read_file(&path).ok_or_else(|| format!("No schematic named '{name}'."))?;
+    let clip = schem::decode(&bytes, config().max_blocks)?;
+    let (w, h, l) = (clip.width, clip.height, clip.length);
+    region_jobs::set_clipboard(uuid, &clip)?;
+    reply(Some(uuid), &format!("Loaded schematic '{name}' ({w}x{h}x{l}) into the clipboard."));
+    Ok(())
+}
+
+fn schem_list(uuid: &str) -> Result<(), String> {
+    require(uuid, NODE_SCHEM_LIST)?;
+    let names = schem::names(storage::list_files(schem::DIR));
+    let text = if names.is_empty() {
+        "No schematics saved.".to_string()
+    } else {
+        format!("Schematics: {}", names.join(", "))
+    };
+    reply(Some(uuid), &text);
+    Ok(())
+}
+
+/// The message a finished (or cancelled) job sends its owner.
+fn finished_message(kind: JobKind, changed: u64, cancelled: bool) -> String {
+    let text = match kind {
+        JobKind::Fill | JobKind::SetBlocks => format!("Set: {changed} block(s) changed."),
+        JobKind::Replace => format!("Replaced: {changed} block(s) changed."),
+        JobKind::Copy => format!("Copied {changed} block(s)."),
+        JobKind::Cut => format!("Cut {changed} block(s)."),
+        JobKind::Paste => format!("Pasted: {changed} block(s) changed."),
+        JobKind::Undo => format!("Undone: {changed} block(s) changed."),
+        JobKind::Redo => format!("Redone: {changed} block(s) changed."),
+    };
+    if cancelled { format!("Cancelled. {text}") } else { text }
+}
+
+/// Wand: a left click on a block with the wand is position 1, a right click
+/// position 2. The click is cancelled, so the block is neither broken nor used.
+fn wand_click(e: &mut PlayerInteractEvent) {
+    let first = match e.action {
+        InteractAction::LeftClickBlock => true,
+        InteractAction::RightClickBlock => false,
+        _ => return,
+    };
+    let (Some(block), Some(item)) = (e.pos.as_ref(), e.item.as_deref()) else { return };
+    if inventory::item_name(item).as_deref() != Some(wand_name(&config().wand_item).as_str()) {
+        return;
+    }
+    let uuid = e.player.clone();
+    if !allowed(&uuid, NODE_SELECT) {
+        return;
+    }
+    let Some(world) = player::world_of(&uuid) else { return };
+    let msg = set_point(&uuid, &world, first, Pos { x: block.x, y: block.y, z: block.z });
+    e.cancelled = true;
+    reply(Some(&uuid), &msg);
+}
+
+fn job_finished(e: &RegionJobFinishedEvent) {
+    reply(Some(&e.owner), &finished_message(e.kind, e.changed, e.cancelled));
+}
+
+struct Builder;
+
+impl Guest for Builder {
+    fn on_enable() {
+        events::register(EventKind::PlayerInteract, Priority::Normal, false);
+        events::register(EventKind::RegionJobFinished, Priority::Normal, false);
+        let config = match storage::read_config(CONFIG_FILE) {
+            Some(text) => serde_yaml::from_str::<Config>(&text).unwrap_or_else(|e| {
+                log::log(log::Level::Warn, &format!("builder: {CONFIG_FILE} unreadable ({e}), using the defaults"));
+                Config::default()
+            }),
+            None => Config::default(),
+        };
+        *STATE.lock() = Some(State { config, selections: BTreeMap::new() });
+    }
+
+    fn on_event(_handler: u32, event: Event) -> Event {
+        match event {
+            Event::PlayerInteract(mut e) => {
+                wand_click(&mut e);
+                Event::PlayerInteract(e)
+            }
+            Event::RegionJobFinished(e) => {
+                job_finished(&e);
+                Event::RegionJobFinished(e)
+            }
+            other => other,
+        }
+    }
+
+    fn on_command(sender: CommandSender, name: String, args: Vec<String>) -> bool {
+        if !COMMANDS.contains(&name.as_str()) {
+            return false;
+        }
+        let result = match caller(&sender) {
+            Err(message) => Err(message),
+            Ok(uuid) => match name.as_str() {
+                "/wand" => cmd_wand(&uuid),
+                "/pos1" => cmd_pos(&uuid, true),
+                "/pos2" => cmd_pos(&uuid, false),
+                "/sel" => cmd_sel(&uuid),
+                "/size" => cmd_size(&uuid),
+                "/set" => cmd_set(&uuid, &args),
+                "/replace" => cmd_replace(&uuid, &args),
+                "/copy" => cmd_copy(&uuid, false),
+                "/cut" => cmd_copy(&uuid, true),
+                "/paste" => cmd_paste(&uuid, &args),
+                "/rotate" => cmd_rotate(&uuid, &args),
+                "/undo" => cmd_history(&uuid, false),
+                "/redo" => cmd_history(&uuid, true),
+                "/schem" => cmd_schem(&uuid, &args),
+                _ => Ok(()),
+            },
+        };
+        if let Err(message) = result {
+            reply(sender.player.as_deref(), &message);
+        }
+        true
+    }
+
+    fn on_tab_complete(sender: CommandSender, name: String, args: Vec<String>) -> Vec<String> {
+        if name != "/schem" || args.len() != 2 || !matches!(args[0].as_str(), "save" | "load") {
+            return Vec::new();
+        }
+        // Brigadier offers the provider only where the source may run the node: the schematic names are
+        // completed only for a player the command itself would accept (`worldedit.schematic.save|.load`).
+        let nodes = if args[0] == "save" { NODES_SCHEM_SAVE } else { NODES_SCHEM_LOAD };
+        let Ok(uuid) = caller(&sender) else {
+            return Vec::new();
+        };
+        if require_any(&uuid, nodes).is_err() {
+            return Vec::new();
+        }
+        schem::names(storage::list_files(schem::DIR))
+            .into_iter()
+            .filter(|n| n.starts_with(args[1].as_str()))
+            .collect()
+    }
+
+    fn on_task(_task: u32) {}
+
+    fn on_disable() {}
+}
+
+bindings::export!(Builder with_types_in bindings);
