@@ -15,6 +15,7 @@
 mod bindings;
 mod pattern;
 mod schem;
+mod selection;
 
 use std::collections::BTreeMap;
 
@@ -28,15 +29,22 @@ use bindings::beichenmc::plugin::events::{
 use bindings::beichenmc::plugin::region_jobs::{
     self, ClipboardVolume, CopyOp, FillOp, JobKind, PasteOp, RegionOp, ReplaceOp,
 };
-use bindings::beichenmc::plugin::types::{BlockPos, ChatTarget, Priority};
-use bindings::beichenmc::plugin::{inventory, log, player, server, storage};
+use bindings::beichenmc::plugin::types::{ChatTarget, Priority};
+use bindings::beichenmc::plugin::{inventory, log, player, server, storage, world};
 use bindings::Guest;
+use selection::{corners, volume, Direction, Pos};
 
 const CONFIG_FILE: &str = "config.yml";
 
 const NODE_WAND: &str = "worldedit.wand";
 const NODE_SELECT: &str = "worldedit.selection.pos";
+const NODE_HPOS: &str = "worldedit.selection.hpos";
 const NODE_SIZE: &str = "worldedit.selection.size";
+const NODE_EXPAND: &str = "worldedit.selection.expand";
+const NODE_CONTRACT: &str = "worldedit.selection.contract";
+const NODE_SHIFT: &str = "worldedit.selection.shift";
+const NODE_OUTSET: &str = "worldedit.selection.outset";
+const NODE_INSET: &str = "worldedit.selection.inset";
 const NODE_REGION_SET: &str = "worldedit.region.set";
 const NODE_REGION_REPLACE: &str = "worldedit.region.replace";
 const NODE_CLIP_COPY: &str = "worldedit.clipboard.copy";
@@ -51,9 +59,9 @@ const NODE_SCHEM_LIST: &str = "worldedit.schematic.list";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 14] = [
-    "/wand", "/pos1", "/pos2", "/sel", "/size", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo",
-    "/redo", "/schem",
+const COMMANDS: [&str; 21] = [
+    "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
+    "/inset", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo", "/redo", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -74,20 +82,6 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self { wand_item: "minecraft:wooden_axe".into(), max_blocks: 4_000_000 }
-    }
-}
-
-/// A block position (the host's `block-pos`, as the guest uses it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Pos {
-    x: i32,
-    y: i32,
-    z: i32,
-}
-
-impl Pos {
-    fn wit(self) -> BlockPos {
-        BlockPos { x: self.x, y: self.y, z: self.z }
     }
 }
 
@@ -160,35 +154,21 @@ fn reply(to: Option<&str>, text: &str) {
     server::send_chat(&target, &json);
 }
 
-/// The player's feet block and world (`player.position`, `player.world-of`).
-fn here(uuid: &str) -> Result<(Pos, String), String> {
+/// The player's feet block, world, yaw, and pitch.
+fn here_full(uuid: &str) -> Result<(Pos, String, f32, f32), String> {
     let loc = player::position(uuid).ok_or("Player not found.")?;
     let pos = Pos {
         x: loc.pos.x.floor() as i32,
         y: loc.pos.y.floor() as i32,
         z: loc.pos.z.floor() as i32,
     };
-    Ok((pos, loc.world))
+    Ok((pos, loc.world, loc.yaw, loc.pitch))
 }
 
-/// `(min, max)` of two corners, in any order.
-fn corners(a: Pos, b: Pos) -> (Pos, Pos) {
-    (
-        Pos { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) },
-        Pos { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) },
-    )
-}
-
-/// Block count of the inclusive box `min..=max`.
-fn volume(min: Pos, max: Pos) -> u64 {
-    // i64 extents, saturating u64 product (audit BMC-09a): corners spanning
-    // the i32 range wrapped the extent negative and the volume down to a small
-    // value, sliding under the selection cap; a saturated volume always reads
-    // over any cap instead.
-    [max.x as i64 - min.x as i64 + 1, max.y as i64 - min.y as i64 + 1, max.z as i64 - min.z as i64 + 1]
-        .iter()
-        .try_fold(1u64, |v, d| v.checked_mul(*d as u64))
-        .unwrap_or(u64::MAX)
+/// The player's feet block and world (`player.position`, `player.world-of`).
+fn here(uuid: &str) -> Result<(Pos, String), String> {
+    let (pos, world, _, _) = here_full(uuid)?;
+    Ok((pos, world))
 }
 
 /// Record one selection point. A point in another world starts a new selection.
@@ -218,9 +198,8 @@ fn set_point(uuid: &str, world: &str, first: bool, pos: Pos) -> String {
     format!("{which} position set to ({}, {}, {}){count}.", pos.x, pos.y, pos.z)
 }
 
-/// The player's selection in their current world, clamped by the cap. The
-/// build-height clamp is the host's (its refusal names the box).
-fn selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
+/// The player's selection in their current world, without enforcing `max_blocks`.
+fn raw_selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
     let (_, world) = here(uuid)?;
     let points = with_state(|s| {
         s.selections.get(uuid).and_then(|sel| match (sel.pos1, sel.pos2, &sel.world) {
@@ -233,12 +212,29 @@ fn selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
         return Err("Your selection is in another world.".into());
     }
     let (min, max) = corners(a, b);
+    Ok((world, min, max))
+}
+
+/// The player's selection in their current world, clamped by the cap. The
+/// build-height clamp is the host's (its refusal names the box).
+fn selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
+    let (world, min, max) = raw_selection(uuid)?;
     let n = volume(min, max);
     let cap = config().max_blocks;
     if n > cap {
         return Err(format!("Too many blocks in selection: {n} (max {cap})."));
     }
     Ok((world, min, max))
+}
+
+/// Replace both corners of the player's selection in `world`.
+fn update_selection(uuid: &str, world: &str, min: Pos, max: Pos) {
+    with_state(|s| {
+        let sel = s.selections.entry(uuid.to_string()).or_default();
+        sel.world = Some(world.to_string());
+        sel.pos1 = Some(min);
+        sel.pos2 = Some(max);
+    });
 }
 
 fn submit(uuid: &str, world: &str, op: RegionOp) -> Result<(), String> {
@@ -253,10 +249,135 @@ fn cmd_wand(uuid: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_pos(uuid: &str, first: bool) -> Result<(), String> {
+fn cmd_pos(uuid: &str, first: bool, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_SELECT)?;
-    let (pos, world) = here(uuid)?;
+    let (feet, world) = here(uuid)?;
+    let pos = if args.is_empty() { feet } else { selection::parse_coords(args)? };
     reply(Some(uuid), &set_point(uuid, &world, first, pos));
+    Ok(())
+}
+
+fn cmd_hpos(uuid: &str, first: bool) -> Result<(), String> {
+    require(uuid, NODE_HPOS)?;
+    let (_, world) = here(uuid)?;
+    let target = player::get_target_block_exact(uuid, 128.0).ok_or("No block in sight.")?;
+    let pos = Pos { x: target.x, y: target.y, z: target.z };
+    reply(Some(uuid), &set_point(uuid, &world, first, pos));
+    Ok(())
+}
+
+fn parse_amount_reverse_dir(
+    args: &[String],
+    yaw: f32,
+    pitch: f32,
+    usage: &str,
+) -> Result<(i32, i32, Direction), String> {
+    let amount: i32 = args
+        .first()
+        .ok_or_else(|| usage.to_string())?
+        .parse()
+        .map_err(|_| usage.to_string())?;
+    let (reverse, dir) = match args.len() {
+        1 => (0, Direction::from_look(yaw, pitch)),
+        2 => match args[1].parse::<i32>() {
+            Ok(rev) => (rev, Direction::from_look(yaw, pitch)),
+            Err(_) => (0, Direction::parse(&args[1], yaw, pitch)?),
+        },
+        _ => {
+            let rev: i32 = args[1].parse().map_err(|_| usage.to_string())?;
+            let dir = Direction::parse(&args[2], yaw, pitch)?;
+            (rev, dir)
+        }
+    };
+    Ok((amount, reverse, dir))
+}
+
+fn cmd_expand(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_EXPAND)?;
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    if args.first().is_some_and(|a| a.eq_ignore_ascii_case("vert")) {
+        let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
+        let top_y = max_y_excl.saturating_sub(1);
+        let new_min = Pos { x: min.x, y: min_y, z: min.z };
+        let new_max = Pos { x: max.x, y: top_y, z: max.z };
+        update_selection(uuid, &world, new_min, new_max);
+        reply(
+            Some(uuid),
+            &format!("Region expanded vertically to y={min_y}..={top_y} ({} block(s) selected).", volume(new_min, new_max)),
+        );
+        return Ok(());
+    }
+    let (amount, reverse, dir) =
+        parse_amount_reverse_dir(args, yaw, pitch, "Usage: //expand <amount|vert> [reverse] [direction]")?;
+    let (new_min, new_max) = selection::expand(min, max, dir, amount, reverse)?;
+    update_selection(uuid, &world, new_min, new_max);
+    reply(
+        Some(uuid),
+        &format!("Region expanded {} ({} block(s) selected).", dir.name(), volume(new_min, new_max)),
+    );
+    Ok(())
+}
+
+fn cmd_contract(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_CONTRACT)?;
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    let (amount, reverse, dir) =
+        parse_amount_reverse_dir(args, yaw, pitch, "Usage: //contract <amount> [reverse] [direction]")?;
+    let (new_min, new_max) = selection::contract(min, max, dir, amount, reverse)?;
+    update_selection(uuid, &world, new_min, new_max);
+    reply(
+        Some(uuid),
+        &format!("Region contracted {} ({} block(s) selected).", dir.name(), volume(new_min, new_max)),
+    );
+    Ok(())
+}
+
+fn cmd_shift(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_SHIFT)?;
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    let usage = "Usage: //shift <amount> [direction]";
+    let amount: i32 = args.first().ok_or(usage)?.parse().map_err(|_| usage)?;
+    let dir = match args.get(1) {
+        Some(token) => Direction::parse(token, yaw, pitch)?,
+        None => Direction::from_look(yaw, pitch),
+    };
+    let (new_min, new_max) = selection::shift(min, max, dir, amount)?;
+    update_selection(uuid, &world, new_min, new_max);
+    reply(Some(uuid), &format!("Region shifted {amount} block(s) {}.", dir.name()));
+    Ok(())
+}
+
+fn cmd_outset_inset(uuid: &str, args: &[String], grow: bool) -> Result<(), String> {
+    require(uuid, if grow { NODE_OUTSET } else { NODE_INSET })?;
+    let usage = if grow { "Usage: //outset [-h|-v] <amount>" } else { "Usage: //inset [-h|-v] <amount>" };
+    let mut horiz = false;
+    let mut vert = false;
+    let mut amount_str: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" => horiz = true,
+            "-v" => vert = true,
+            other if amount_str.is_none() => amount_str = Some(other),
+            _ => return Err(usage.into()),
+        }
+    }
+    if !horiz && !vert {
+        horiz = true;
+        vert = true;
+    }
+    let amount: i32 = amount_str.ok_or(usage)?.parse().map_err(|_| usage)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    let (new_min, new_max) = if grow {
+        selection::outset(min, max, amount, horiz, vert)?
+    } else {
+        selection::inset(min, max, amount, horiz, vert)?
+    };
+    update_selection(uuid, &world, new_min, new_max);
+    let verb = if grow { "outset" } else { "inset" };
+    reply(Some(uuid), &format!("Region {verb} by {amount} ({} block(s) selected).", volume(new_min, new_max)));
     Ok(())
 }
 
@@ -487,10 +608,17 @@ impl Guest for Builder {
             Err(message) => Err(message),
             Ok(uuid) => match name.as_str() {
                 "/wand" => cmd_wand(&uuid),
-                "/pos1" => cmd_pos(&uuid, true),
-                "/pos2" => cmd_pos(&uuid, false),
+                "/pos1" => cmd_pos(&uuid, true, &args),
+                "/pos2" => cmd_pos(&uuid, false, &args),
+                "/hpos1" => cmd_hpos(&uuid, true),
+                "/hpos2" => cmd_hpos(&uuid, false),
                 "/sel" => cmd_sel(&uuid),
                 "/size" => cmd_size(&uuid),
+                "/expand" => cmd_expand(&uuid, &args),
+                "/contract" => cmd_contract(&uuid, &args),
+                "/shift" => cmd_shift(&uuid, &args),
+                "/outset" => cmd_outset_inset(&uuid, &args, true),
+                "/inset" => cmd_outset_inset(&uuid, &args, false),
                 "/set" => cmd_set(&uuid, &args),
                 "/replace" => cmd_replace(&uuid, &args),
                 "/copy" => cmd_copy(&uuid, false),

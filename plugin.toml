@@ -2,7 +2,7 @@
 # The roots carry the double-slash convention: `//set stone` is the root `/set`, and `/rotate` stays vanilla's.
 # Config: plugins/builder/config.yml (`wand_item`, `max_blocks`).
 # Schematics: plugins/builder/schematics/<name>.schem.
-commands = ["/wand", "/pos1", "/pos2", "/sel", "/size", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo", "/redo", "/schem"]
+commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo", "/redo", "/schem"]
 
 # Match the guest's op >= 2 fallback when no permission is set.
 command-permission-op = 2
@@ -13,8 +13,15 @@ command-permission-op = 2
 "/wand" = "worldedit.wand"
 "/pos1" = "worldedit.selection.pos"
 "/pos2" = "worldedit.selection.pos"
+"/hpos1" = "worldedit.selection.hpos"
+"/hpos2" = "worldedit.selection.hpos"
 "/sel" = "worldedit.selection.pos"
 "/size" = "worldedit.selection.size"
+"/expand" = "worldedit.selection.expand"
+"/contract" = "worldedit.selection.contract"
+"/shift" = "worldedit.selection.shift"
+"/outset" = "worldedit.selection.outset"
+"/inset" = "worldedit.selection.inset"
 "/set" = "worldedit.region.set"
 "/replace" = "worldedit.region.replace"
 "/copy" = "worldedit.clipboard.copy"
