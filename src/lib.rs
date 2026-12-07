@@ -275,7 +275,11 @@ fn cmd_size(uuid: &str) -> Result<(), String> {
     })
     .ok_or(NEED_SELECTION)?;
     let (min, max) = corners(a, b);
-    let (w, h, l) = (max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1);
+    let (w, h, l) = (
+        max.x as i64 - min.x as i64 + 1,
+        max.y as i64 - min.y as i64 + 1,
+        max.z as i64 - min.z as i64 + 1,
+    );
     reply(Some(uuid), &format!("Selection: {w}x{h}x{l} ({} block(s)).", volume(min, max)));
     Ok(())
 }
@@ -321,14 +325,25 @@ fn cmd_paste(uuid: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a rotation angle (any integer multiple of 90, e.g. `90`, `-90`, `180`, `270`, `360`)
+/// into clockwise quarter-turns in `0..4`.
+fn parse_rotation(arg: &str) -> Result<u8, String> {
+    let angle: i32 = arg.parse().map_err(|_| "Usage: //rotate <90|180|270>".to_string())?;
+    if angle % 90 != 0 {
+        return Err("Usage: //rotate <90|180|270>".into());
+    }
+    Ok((angle.rem_euclid(360) / 90) as u8)
+}
+
 fn cmd_rotate(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_CLIP_ROTATE)?;
-    let turns: u8 = match args.first().map(String::as_str) {
-        Some("90") => 1,
-        Some("180") => 2,
-        Some("270") => 3,
-        _ => return Err("Usage: //rotate <90|180|270>".into()),
-    };
+    let arg = args.first().map(String::as_str).ok_or("Usage: //rotate <90|180|270>")?;
+    let turns = parse_rotation(arg)?;
+    if turns == 0 {
+        region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
+        reply(Some(uuid), "Rotated the clipboard by 0°.");
+        return Ok(());
+    }
     region_jobs::rotate_clipboard(uuid, turns)?;
     reply(Some(uuid), &format!("Rotated the clipboard by {}°.", u32::from(turns) * 90));
     Ok(())
@@ -519,3 +534,59 @@ impl Guest for Builder {
 }
 
 bindings::export!(Builder with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corners_and_volume_handle_order_and_extremes() {
+        let a = Pos { x: 10, y: -5, z: 3 };
+        let b = Pos { x: -2, y: 8, z: 3 };
+        let (min, max) = corners(a, b);
+        assert_eq!(min, Pos { x: -2, y: -5, z: 3 });
+        assert_eq!(max, Pos { x: 10, y: 8, z: 3 });
+        assert_eq!(volume(min, max), 13 * 14 * 1);
+
+        // Extreme coordinates spanning i32 range must saturate instead of wrapping.
+        let huge = volume(
+            Pos { x: i32::MIN, y: i32::MIN, z: i32::MIN },
+            Pos { x: i32::MAX, y: i32::MAX, z: i32::MAX },
+        );
+        assert_eq!(huge, u64::MAX);
+    }
+
+    #[test]
+    fn wand_name_adds_default_namespace() {
+        assert_eq!(wand_name("wooden_axe"), "minecraft:wooden_axe");
+        assert_eq!(wand_name("minecraft:stick"), "minecraft:stick");
+        assert_eq!(wand_name("custom:wand"), "custom:wand");
+    }
+
+    #[test]
+    fn parse_rotation_handles_multiples_and_negatives() {
+        assert_eq!(parse_rotation("90").unwrap(), 1);
+        assert_eq!(parse_rotation("180").unwrap(), 2);
+        assert_eq!(parse_rotation("270").unwrap(), 3);
+        assert_eq!(parse_rotation("-90").unwrap(), 3);
+        assert_eq!(parse_rotation("-180").unwrap(), 2);
+        assert_eq!(parse_rotation("-270").unwrap(), 1);
+        assert_eq!(parse_rotation("0").unwrap(), 0);
+        assert_eq!(parse_rotation("360").unwrap(), 0);
+        assert_eq!(parse_rotation("450").unwrap(), 1);
+        assert!(parse_rotation("45").is_err());
+        assert!(parse_rotation("abc").is_err());
+    }
+
+    #[test]
+    fn finished_message_formats_all_kinds() {
+        assert_eq!(finished_message(JobKind::Fill, 10, false), "Set: 10 block(s) changed.");
+        assert_eq!(finished_message(JobKind::SetBlocks, 5, true), "Cancelled. Set: 5 block(s) changed.");
+        assert_eq!(finished_message(JobKind::Replace, 3, false), "Replaced: 3 block(s) changed.");
+        assert_eq!(finished_message(JobKind::Copy, 8, false), "Copied 8 block(s).");
+        assert_eq!(finished_message(JobKind::Cut, 8, false), "Cut 8 block(s).");
+        assert_eq!(finished_message(JobKind::Paste, 12, false), "Pasted: 12 block(s) changed.");
+        assert_eq!(finished_message(JobKind::Undo, 4, false), "Undone: 4 block(s) changed.");
+        assert_eq!(finished_message(JobKind::Redo, 4, false), "Redone: 4 block(s) changed.");
+    }
+}

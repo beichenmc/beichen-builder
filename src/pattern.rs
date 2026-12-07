@@ -5,17 +5,46 @@
 
 use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
 
+/// Split a comma-separated pattern or mask list while keeping commas inside
+/// block-state brackets (`oak_stairs[facing=north,half=top]`) intact.
+fn split_entries(text: &str) -> Result<Vec<&str>, String> {
+    let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return Err("Unmatched ']' in block state".into());
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                entries.push(&text[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("Unclosed '[' in block state".into());
+    }
+    entries.push(&text[start..]);
+    Ok(entries)
+}
+
 /// `60%stone,40%andesite` as weighted states, in input order. A token without
 /// `%` has weight 1; weights need not sum to 100.
 pub fn parse(text: &str) -> Result<Vec<WeightedState>, String> {
     let mut out = Vec::new();
-    for token in text.split(',') {
+    for token in split_entries(text)? {
         let (weight, state) = match token.split_once('%') {
-            Some((w, body)) => {
+            Some((w, body)) if !w.contains('[') => {
                 let weight: f64 = w.parse().map_err(|_| format!("Bad weight '{w}' in pattern"))?;
                 (weight, body)
             }
-            None => (1.0, token),
+            _ => (1.0, token),
         };
         if !weight.is_finite() || weight <= 0.0 {
             return Err(format!("Weight must be positive in '{token}'"));
@@ -31,9 +60,83 @@ pub fn parse(text: &str) -> Result<Vec<WeightedState>, String> {
 /// `stone,oak_log[axis=x]` as mask entries. Each entry is a block state; the
 /// host matches the block type and the listed properties.
 pub fn parse_mask(text: &str) -> Result<Vec<String>, String> {
-    let entries: Vec<String> = text.split(',').map(str::to_string).collect();
+    let entries: Vec<String> = split_entries(text)?.into_iter().map(str::to_string).collect();
     if entries.iter().any(String::is_empty) {
         return Err("Empty mask entry".into());
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_single_and_weighted_patterns() {
+        let single = parse("stone").unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].weight, 1.0);
+        assert_eq!(single[0].state, "stone");
+
+        let weighted = parse("60%stone,40%andesite").unwrap();
+        assert_eq!(weighted.len(), 2);
+        assert_eq!(weighted[0].weight, 60.0);
+        assert_eq!(weighted[0].state, "stone");
+        assert_eq!(weighted[1].weight, 40.0);
+        assert_eq!(weighted[1].state, "andesite");
+
+        let mixed = parse("12.5%minecraft:oak_planks,dirt").unwrap();
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0].weight, 12.5);
+        assert_eq!(mixed[0].state, "minecraft:oak_planks");
+        assert_eq!(mixed[1].weight, 1.0);
+        assert_eq!(mixed[1].state, "dirt");
+    }
+
+    #[test]
+    fn parse_preserves_commas_inside_block_state_properties() {
+        let one = parse("oak_stairs[facing=north,half=top]").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].weight, 1.0);
+        assert_eq!(one[0].state, "oak_stairs[facing=north,half=top]");
+
+        let two = parse("60%oak_stairs[facing=north,half=top],40%cobblestone_stairs[facing=south,half=bottom]").unwrap();
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].weight, 60.0);
+        assert_eq!(two[0].state, "oak_stairs[facing=north,half=top]");
+        assert_eq!(two[1].weight, 40.0);
+        assert_eq!(two[1].state, "cobblestone_stairs[facing=south,half=bottom]");
+    }
+
+    #[test]
+    fn parse_rejects_invalid_patterns() {
+        assert!(parse("").is_err());
+        assert!(parse("stone,").is_err());
+        assert!(parse(",stone").is_err());
+        assert!(parse("stone,,dirt").is_err());
+        assert!(parse("0%stone").is_err());
+        assert!(parse("-5%stone").is_err());
+        assert!(parse("NaN%stone").is_err());
+        assert!(parse("inf%stone").is_err());
+        assert!(parse("abc%stone").is_err());
+        assert!(parse("50%").is_err());
+        assert!(parse("oak_stairs[facing=north").is_err());
+        assert!(parse("oak_stairs]facing=north[").is_err());
+    }
+
+    #[test]
+    fn parse_mask_handles_properties_and_errors() {
+        let mask = parse_mask("oak_stairs[facing=north,half=top],stone_slab[type=top,waterlogged=false]").unwrap();
+        assert_eq!(
+            mask,
+            vec![
+                "oak_stairs[facing=north,half=top]".to_string(),
+                "stone_slab[type=top,waterlogged=false]".to_string(),
+            ]
+        );
+        assert!(parse_mask("").is_err());
+        assert!(parse_mask("stone,").is_err());
+        assert!(parse_mask("oak_log[axis=x").is_err());
+        assert!(parse_mask("oak_log]axis=x").is_err());
+    }
 }

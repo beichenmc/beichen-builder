@@ -184,7 +184,8 @@ pub fn decode(bytes: &[u8], max_volume: u64) -> Result<ClipboardVolume, String> 
                 Some(Tag::ByteArray(v)) => v.as_slice(),
                 _ => return Err("schematic v2 is missing 'BlockData'".into()),
             };
-            (palette, data, schem.get_list("BlockEntities"))
+            let entities = schem.get_list("BlockEntities").or_else(|| schem.get_list("TileEntities"));
+            (palette, data, entities)
         }
         other => return Err(format!("unsupported schematic version {other}")),
     };
@@ -215,14 +216,14 @@ pub fn decode(bytes: &[u8], max_volume: u64) -> Result<ClipboardVolume, String> 
                 return Err("schematic block data is truncated".into());
             };
             pos += 1;
+            if shift == 28 && (b as u8 & 0xf0) != 0 {
+                return Err("schematic block data has an oversized varint".into());
+            }
             value |= u32::from(b as u8 & 0x7f) << shift;
             if b as u8 & 0x80 == 0 {
                 break;
             }
             shift += 7;
-            if shift >= 35 {
-                return Err("schematic block data has an oversized varint".into());
-            }
         }
         let index = *by_index
             .get(&value)
@@ -266,4 +267,157 @@ pub fn decode(bytes: &[u8], max_volume: u64) -> Result<ClipboardVolume, String> 
         cells,
         block_entities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_for_validates_names() {
+        assert_eq!(path_for("house_01-a").unwrap(), "schematics/house_01-a.schem");
+        assert_eq!(path_for(&"a".repeat(64)).unwrap(), format!("schematics/{}.schem", "a".repeat(64)));
+        assert!(path_for("").is_err());
+        assert!(path_for(&"a".repeat(65)).is_err());
+        assert!(path_for("../escape").is_err());
+        assert!(path_for("sub/name").is_err());
+        assert!(path_for("sub\\name").is_err());
+        assert!(path_for("house.schem").is_err());
+        assert!(path_for("my house").is_err());
+    }
+
+    #[test]
+    fn names_filters_and_sorts() {
+        let files = vec![
+            "schematics/beta.schem".to_string(),
+            "schematics/readme.txt".to_string(),
+            "alpha.schem".to_string(),
+            "schematics/gamma.schem".to_string(),
+        ];
+        assert_eq!(names(files), vec!["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn v3_encode_decode_roundtrip_is_deterministic() {
+        // Use >128 palette entries to exercise multi-byte varint encoding/decoding.
+        let palette: Vec<String> = (0..140).map(|i| format!("minecraft:stone_{i}")).collect();
+        let cells: Vec<u16> = (0..140).map(|i| i as u16).collect();
+        let mut be = Compound::new();
+        be.insert("id", Tag::String("minecraft:sign".into()));
+        be.insert("is_waxed", Tag::Byte(1));
+        let mut be_bytes = Vec::new();
+        mc_nbt::binary::write_named("", &be, &mut be_bytes).unwrap();
+
+        let clip = ClipboardVolume {
+            width: 7,
+            height: 4,
+            length: 5,
+            offset: BlockPos { x: -2, y: 0, z: 3 },
+            palette,
+            cells,
+            block_entities: vec![(BlockPos { x: 1, y: 2, z: 3 }, be_bytes)],
+        };
+
+        let bytes1 = encode(&clip).unwrap();
+        let decoded = decode(&bytes1, 1000).unwrap();
+        assert_eq!(decoded.width, clip.width);
+        assert_eq!(decoded.height, clip.height);
+        assert_eq!(decoded.length, clip.length);
+        assert_eq!(decoded.offset.x, clip.offset.x);
+        assert_eq!(decoded.offset.y, clip.offset.y);
+        assert_eq!(decoded.offset.z, clip.offset.z);
+        assert_eq!(decoded.palette, clip.palette);
+        assert_eq!(decoded.cells, clip.cells);
+        assert_eq!(decoded.block_entities.len(), 1);
+        assert_eq!(decoded.block_entities[0].0.x, 1);
+        assert_eq!(decoded.block_entities[0].0.y, 2);
+        assert_eq!(decoded.block_entities[0].0.z, 3);
+
+        let bytes2 = encode(&decoded).unwrap();
+        assert_eq!(bytes1, bytes2, "save -> load -> save must be byte-identical");
+    }
+
+    #[test]
+    fn decodes_sponge_v2_with_tile_entities() {
+        let mut palette = Compound::new();
+        palette.insert("minecraft:air", Tag::Int(0));
+        palette.insert("minecraft:chest[facing=north]", Tag::Int(1));
+
+        let mut te = Compound::new();
+        te.insert("Pos", Tag::IntArray(vec![1, 0, 0]));
+        te.insert("Id", Tag::String("minecraft:chest".into()));
+        te.insert("CustomName", Tag::String("Loot".into()));
+        let mut tes = List::new();
+        tes.push(Tag::Compound(te));
+
+        let mut root = Compound::new();
+        root.insert("Version", Tag::Int(2));
+        root.insert("Width", Tag::Short(2));
+        root.insert("Height", Tag::Short(1));
+        root.insert("Length", Tag::Short(1));
+        root.insert("Palette", Tag::Compound(palette));
+        root.insert("BlockData", Tag::ByteArray(vec![0, 1]));
+        root.insert("TileEntities", Tag::List(tes));
+
+        let gz = mc_nbt::write_gzip_named("Schematic", &root).unwrap();
+        let decoded = decode(&gz, 100).unwrap();
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.length, 1);
+        assert_eq!(decoded.cells, vec![0, 1]);
+        assert_eq!(decoded.block_entities.len(), 1);
+        let (_, tag) = mc_nbt::binary::read_named(&decoded.block_entities[0].1).unwrap();
+        assert_eq!(tag.get_str("id"), Some("minecraft:chest"));
+        assert_eq!(tag.get_str("CustomName"), Some("Loot"));
+    }
+
+    #[test]
+    fn decode_rejects_malformed_or_oversized_schematics() {
+        // Volume over max_volume.
+        let clip = ClipboardVolume {
+            width: 4,
+            height: 4,
+            length: 4,
+            offset: BlockPos { x: 0, y: 0, z: 0 },
+            palette: vec!["minecraft:stone".into()],
+            cells: vec![0; 64],
+            block_entities: Vec::new(),
+        };
+        let gz = encode(&clip).unwrap();
+        assert!(decode(&gz, 63).unwrap_err().contains("max 63"));
+
+        // Oversized 5-byte varint (> u32::MAX).
+        let mut palette = Compound::new();
+        palette.insert("minecraft:stone", Tag::Int(0));
+        let mut blocks = Compound::new();
+        blocks.insert("Palette", Tag::Compound(palette));
+        blocks.insert("Data", Tag::ByteArray(vec![-128, -128, -128, -128, 0x10]));
+        let mut schem = Compound::new();
+        schem.insert("Version", Tag::Int(3));
+        schem.insert("Width", Tag::Short(1));
+        schem.insert("Height", Tag::Short(1));
+        schem.insert("Length", Tag::Short(1));
+        schem.insert("Blocks", Tag::Compound(blocks));
+        let mut root = Compound::new();
+        root.insert("Schematic", Tag::Compound(schem));
+        let bad_varint = mc_nbt::write_gzip_named("", &root).unwrap();
+        assert!(decode(&bad_varint, 10).unwrap_err().contains("oversized varint"));
+
+        // Truncated block data.
+        let mut blocks2 = Compound::new();
+        let mut palette2 = Compound::new();
+        palette2.insert("minecraft:stone", Tag::Int(0));
+        blocks2.insert("Palette", Tag::Compound(palette2));
+        blocks2.insert("Data", Tag::ByteArray(vec![0]));
+        let mut schem2 = Compound::new();
+        schem2.insert("Version", Tag::Int(3));
+        schem2.insert("Width", Tag::Short(2));
+        schem2.insert("Height", Tag::Short(1));
+        schem2.insert("Length", Tag::Short(1));
+        schem2.insert("Blocks", Tag::Compound(blocks2));
+        let mut root2 = Compound::new();
+        root2.insert("Schematic", Tag::Compound(schem2));
+        let truncated = mc_nbt::write_gzip_named("", &root2).unwrap();
+        assert!(decode(&truncated, 10).unwrap_err().contains("truncated"));
+    }
 }
