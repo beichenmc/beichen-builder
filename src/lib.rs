@@ -13,6 +13,7 @@
 //! Config: `plugins/builder/config.yml` (`wand_item`, `max_blocks`).
 
 mod bindings;
+mod geometry;
 mod pattern;
 mod schem;
 mod selection;
@@ -47,6 +48,10 @@ const NODE_OUTSET: &str = "worldedit.selection.outset";
 const NODE_INSET: &str = "worldedit.selection.inset";
 const NODE_REGION_SET: &str = "worldedit.region.set";
 const NODE_REGION_REPLACE: &str = "worldedit.region.replace";
+const NODE_REGION_WALLS: &str = "worldedit.region.walls";
+const NODE_REGION_FACES: &str = "worldedit.region.faces";
+const NODE_GEN_SPHERE: &str = "worldedit.generation.sphere";
+const NODE_GEN_CYLINDER: &str = "worldedit.generation.cylinder";
 const NODE_CLIP_COPY: &str = "worldedit.clipboard.copy";
 const NODE_CLIP_CUT: &str = "worldedit.clipboard.cut";
 const NODE_CLIP_PASTE: &str = "worldedit.clipboard.paste";
@@ -59,9 +64,10 @@ const NODE_SCHEM_LIST: &str = "worldedit.schematic.list";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 21] = [
+const COMMANDS: [&str; 27] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
-    "/inset", "/set", "/replace", "/copy", "/cut", "/paste", "/rotate", "/undo", "/redo", "/schem",
+    "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/copy", "/cut",
+    "/paste", "/rotate", "/undo", "/redo", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -428,6 +434,77 @@ fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn shape_seed(origin: Pos, salt: u64) -> u64 {
+    ((origin.x as u64) << 42) ^ ((origin.y as u64) << 21) ^ (origin.z as u64) ^ salt
+}
+
+fn cmd_walls(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_WALLS)?;
+    let pattern = pattern::parse(args.first().ok_or("Usage: //walls <pattern>")?)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::walls(min, max, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(min, 0x5741_4c4c));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Setting {n} wall block(s)..."));
+    Ok(())
+}
+
+fn cmd_faces(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_FACES)?;
+    let pattern = pattern::parse(args.first().ok_or("Usage: //faces <pattern>")?)?;
+    let (world, min, max) = raw_selection(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::faces(min, max, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(min, 0x4641_4345));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Setting {n} face block(s)..."));
+    Ok(())
+}
+
+fn cmd_sphere(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
+    require(uuid, NODE_GEN_SPHERE)?;
+    let usage = if hollow { "Usage: //hsphere <pattern> <radius>" } else { "Usage: //sphere <pattern> <radius>" };
+    let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    let pattern = pattern::parse(pat_str)?;
+    let (rx, ry, rz) = geometry::parse_sphere_radii(rad_str)?;
+    let (center, world) = here(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::sphere(center, rx, ry, rz, hollow, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x5350_4852));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Generating sphere ({n} block(s))..."));
+    Ok(())
+}
+
+fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
+    require(uuid, NODE_GEN_CYLINDER)?;
+    let usage =
+        if hollow { "Usage: //hcyl <pattern> <radius> [height]" } else { "Usage: //cyl <pattern> <radius> [height]" };
+    let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    let pattern = pattern::parse(pat_str)?;
+    let (rx, rz) = geometry::parse_cyl_radii(rad_str)?;
+    let height: i32 = match args.get(2) {
+        Some(h) => h.parse().map_err(|_| format!("Invalid height '{h}'."))?,
+        None => 1,
+    };
+    let (center, world) = here(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::cylinder(center, rx, rz, height, hollow, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x4359_4c49));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Generating cylinder ({n} block(s))..."));
+    Ok(())
+}
+
 fn cmd_copy(uuid: &str, cut: bool) -> Result<(), String> {
     require(uuid, if cut { NODE_CLIP_CUT } else { NODE_CLIP_COPY })?;
     let (origin, _) = here(uuid)?;
@@ -621,6 +698,12 @@ impl Guest for Builder {
                 "/inset" => cmd_outset_inset(&uuid, &args, false),
                 "/set" => cmd_set(&uuid, &args),
                 "/replace" => cmd_replace(&uuid, &args),
+                "/walls" => cmd_walls(&uuid, &args),
+                "/faces" => cmd_faces(&uuid, &args),
+                "/sphere" => cmd_sphere(&uuid, &args, false),
+                "/hsphere" => cmd_sphere(&uuid, &args, true),
+                "/cyl" => cmd_cyl(&uuid, &args, false),
+                "/hcyl" => cmd_cyl(&uuid, &args, true),
                 "/copy" => cmd_copy(&uuid, false),
                 "/cut" => cmd_copy(&uuid, true),
                 "/paste" => cmd_paste(&uuid, &args),
