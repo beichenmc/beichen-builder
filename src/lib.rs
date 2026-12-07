@@ -61,13 +61,15 @@ const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.
 const NODES_SCHEM_SAVE: &[&str] = &["worldedit.schematic.save", "worldedit.clipboard.save"];
 const NODES_SCHEM_LOAD: &[&str] = &["worldedit.schematic.load", "worldedit.clipboard.load"];
 const NODE_SCHEM_LIST: &str = "worldedit.schematic.list";
+const NODE_SCHEM_DELETE: &str = "worldedit.schematic.delete";
+const NODE_CANCEL: &str = "worldedit.cancel";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 27] = [
+const COMMANDS: [&str; 28] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
     "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/copy", "/cut",
-    "/paste", "/rotate", "/undo", "/redo", "/schem",
+    "/paste", "/rotate", "/undo", "/redo", "/cancel", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -103,6 +105,8 @@ struct State {
     config: Config,
     /// Selections by player uuid.
     selections: BTreeMap<String, Selection>,
+    /// Active (queued or running) region job ids by owner uuid.
+    active_jobs: BTreeMap<String, Vec<u64>>,
 }
 
 /// Never held across a host call: a host call can re-enter the guest (a job
@@ -111,7 +115,11 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE.lock();
-    let state = guard.get_or_insert_with(|| State { config: Config::default(), selections: BTreeMap::new() });
+    let state = guard.get_or_insert_with(|| State {
+        config: Config::default(),
+        selections: BTreeMap::new(),
+        active_jobs: BTreeMap::new(),
+    });
     f(state)
 }
 
@@ -244,7 +252,20 @@ fn update_selection(uuid: &str, world: &str, min: Pos, max: Pos) {
 }
 
 fn submit(uuid: &str, world: &str, op: RegionOp) -> Result<(), String> {
-    region_jobs::submit(uuid, world, &op).map(|_| ())
+    let job_id = region_jobs::submit(uuid, world, &op)?;
+    with_state(|s| s.active_jobs.entry(uuid.to_string()).or_default().push(job_id));
+    Ok(())
+}
+
+fn forget_job(owner: &str, job_id: u64) {
+    with_state(|s| {
+        if let Some(jobs) = s.active_jobs.get_mut(owner) {
+            jobs.retain(|&id| id != job_id);
+            if jobs.is_empty() {
+                s.active_jobs.remove(owner);
+            }
+        }
+    });
 }
 
 fn cmd_wand(uuid: &str) -> Result<(), String> {
@@ -555,13 +576,30 @@ fn cmd_history(uuid: &str, forward: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_cancel(uuid: &str) -> Result<(), String> {
+    require(uuid, NODE_CANCEL)?;
+    let job_ids = with_state(|s| s.active_jobs.remove(uuid).unwrap_or_default());
+    let mut cancelled = 0usize;
+    for id in job_ids {
+        if region_jobs::cancel_job(id) {
+            cancelled += 1;
+        }
+    }
+    if cancelled == 0 {
+        return Err("No active region jobs to cancel.".into());
+    }
+    reply(Some(uuid), &format!("Cancelled {cancelled} region job(s)."));
+    Ok(())
+}
+
 fn cmd_schem(uuid: &str, args: &[String]) -> Result<(), String> {
     let name = args.get(1);
     match args.first().map(String::as_str) {
         Some("save") => schem_save(uuid, name.ok_or("Usage: //schem save <name>")?),
         Some("load") => schem_load(uuid, name.ok_or("Usage: //schem load <name>")?),
         Some("list") => schem_list(uuid),
-        _ => Err("Usage: //schem <save|load|list> [name]".into()),
+        Some("delete") => schem_delete(uuid, name.ok_or("Usage: //schem delete <name>")?),
+        _ => Err("Usage: //schem <save|load|list|delete> [name]".into()),
     }
 }
 
@@ -607,6 +645,16 @@ fn schem_list(uuid: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn schem_delete(uuid: &str, name: &str) -> Result<(), String> {
+    require(uuid, NODE_SCHEM_DELETE)?;
+    let path = schem::path_for(name)?;
+    if !storage::remove_file(&path) {
+        return Err(format!("No schematic named '{name}'."));
+    }
+    reply(Some(uuid), &format!("Deleted schematic '{name}'."));
+    Ok(())
+}
+
 /// The message a finished (or cancelled) job sends its owner.
 fn finished_message(kind: JobKind, changed: u64, cancelled: bool) -> String {
     let text = match kind {
@@ -644,7 +692,14 @@ fn wand_click(e: &mut PlayerInteractEvent) {
 }
 
 fn job_finished(e: &RegionJobFinishedEvent) {
+    forget_job(&e.owner, e.job_id);
     reply(Some(&e.owner), &finished_message(e.kind, e.changed, e.cancelled));
+}
+
+const DIRECTIONS: &[&str] = &["north", "south", "east", "west", "up", "down"];
+
+fn filter_prefix(candidates: &[&str], prefix: &str) -> Vec<String> {
+    candidates.iter().filter(|c| c.starts_with(prefix)).map(|c| (*c).to_string()).collect()
 }
 
 struct Builder;
@@ -660,7 +715,7 @@ impl Guest for Builder {
             }),
             None => Config::default(),
         };
-        *STATE.lock() = Some(State { config, selections: BTreeMap::new() });
+        *STATE.lock() = Some(State { config, selections: BTreeMap::new(), active_jobs: BTreeMap::new() });
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {
@@ -710,6 +765,7 @@ impl Guest for Builder {
                 "/rotate" => cmd_rotate(&uuid, &args),
                 "/undo" => cmd_history(&uuid, false),
                 "/redo" => cmd_history(&uuid, true),
+                "/cancel" => cmd_cancel(&uuid),
                 "/schem" => cmd_schem(&uuid, &args),
                 _ => Ok(()),
             },
@@ -721,22 +777,54 @@ impl Guest for Builder {
     }
 
     fn on_tab_complete(sender: CommandSender, name: String, args: Vec<String>) -> Vec<String> {
-        if name != "/schem" || args.len() != 2 || !matches!(args[0].as_str(), "save" | "load") {
-            return Vec::new();
-        }
-        // Brigadier offers the provider only where the source may run the node: the schematic names are
-        // completed only for a player the command itself would accept (`worldedit.schematic.save|.load`).
-        let nodes = if args[0] == "save" { NODES_SCHEM_SAVE } else { NODES_SCHEM_LOAD };
         let Ok(uuid) = caller(&sender) else {
             return Vec::new();
         };
-        if require_any(&uuid, nodes).is_err() {
-            return Vec::new();
+        let prefix = args.last().map(String::as_str).unwrap_or("");
+        match (name.as_str(), args.len()) {
+            ("/schem", 1) => {
+                let mut subs = Vec::new();
+                if require_any(&uuid, NODES_SCHEM_SAVE).is_ok() {
+                    subs.push("save");
+                }
+                if require_any(&uuid, NODES_SCHEM_LOAD).is_ok() {
+                    subs.push("load");
+                }
+                if require(&uuid, NODE_SCHEM_LIST).is_ok() {
+                    subs.push("list");
+                }
+                if require(&uuid, NODE_SCHEM_DELETE).is_ok() {
+                    subs.push("delete");
+                }
+                filter_prefix(&subs, prefix)
+            }
+            ("/schem", 2) => {
+                let ok = match args[0].as_str() {
+                    "save" => require_any(&uuid, NODES_SCHEM_SAVE).is_ok(),
+                    "load" => require_any(&uuid, NODES_SCHEM_LOAD).is_ok(),
+                    "delete" => require(&uuid, NODE_SCHEM_DELETE).is_ok(),
+                    _ => false,
+                };
+                if !ok {
+                    return Vec::new();
+                }
+                schem::names(storage::list_files(schem::DIR))
+                    .into_iter()
+                    .filter(|n| n.starts_with(prefix))
+                    .collect()
+            }
+            ("/rotate", 1) if require(&uuid, NODE_CLIP_ROTATE).is_ok() => {
+                filter_prefix(&["90", "180", "270", "-90"], prefix)
+            }
+            ("/paste", 1) if require(&uuid, NODE_CLIP_PASTE).is_ok() => filter_prefix(&["-a"], prefix),
+            ("/expand", 1) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(&["vert"], prefix),
+            ("/expand", 2 | 3) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(DIRECTIONS, prefix),
+            ("/contract", 2 | 3) if require(&uuid, NODE_CONTRACT).is_ok() => filter_prefix(DIRECTIONS, prefix),
+            ("/shift", 2) if require(&uuid, NODE_SHIFT).is_ok() => filter_prefix(DIRECTIONS, prefix),
+            ("/outset", 1) if require(&uuid, NODE_OUTSET).is_ok() => filter_prefix(&["-h", "-v"], prefix),
+            ("/inset", 1) if require(&uuid, NODE_INSET).is_ok() => filter_prefix(&["-h", "-v"], prefix),
+            _ => Vec::new(),
         }
-        schem::names(storage::list_files(schem::DIR))
-            .into_iter()
-            .filter(|n| n.starts_with(args[1].as_str()))
-            .collect()
     }
 
     fn on_task(_task: u32) {}
@@ -799,5 +887,24 @@ mod tests {
         assert_eq!(finished_message(JobKind::Paste, 12, false), "Pasted: 12 block(s) changed.");
         assert_eq!(finished_message(JobKind::Undo, 4, false), "Undone: 4 block(s) changed.");
         assert_eq!(finished_message(JobKind::Redo, 4, false), "Redone: 4 block(s) changed.");
+    }
+
+    #[test]
+    fn filter_prefix_matches_expected_candidates() {
+        assert_eq!(filter_prefix(DIRECTIONS, "n"), vec!["north"]);
+        assert_eq!(filter_prefix(DIRECTIONS, ""), vec!["north", "south", "east", "west", "up", "down"]);
+        assert!(filter_prefix(DIRECTIONS, "z").is_empty());
+    }
+
+    #[test]
+    fn active_job_tracking_forgets_finished_jobs() {
+        let owner = "00000000-0000-0000-0000-000000000001";
+        with_state(|s| s.active_jobs.entry(owner.to_string()).or_default().extend([10, 11]));
+        forget_job(owner, 10);
+        let remaining = with_state(|s| s.active_jobs.get(owner).cloned());
+        assert_eq!(remaining, Some(vec![11]));
+        forget_job(owner, 11);
+        let after = with_state(|s| s.active_jobs.get(owner).cloned());
+        assert_eq!(after, None);
     }
 }
