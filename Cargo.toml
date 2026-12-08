@@ -21,6 +21,15 @@ serde_yaml = "0.9"
 parking_lot = "0.12"
 
 [profile.release]
-lto = true
+opt-level = 3
+lto = "thin"
 codegen-units = 1
 panic = "abort"
+strip = "debuginfo"
+
+[profile.dev-wasm]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 16
+incremental = true
