@@ -2,7 +2,7 @@
 # The roots carry the double-slash convention: `//set stone` is the root `/set`, and `/rotate` stays vanilla's.
 # Config: plugins/builder/config.yml (`wand_item`, `max_blocks`).
 # Schematics: plugins/builder/schematics/<name>.schem.
-commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/copy", "/cut", "/paste", "/rotate", "/undo", "/redo", "/cancel", "/schem"]
+commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br", "/undo", "/redo", "/cancel", "/schem"]
 
 # Match the guest's op >= 2 fallback when no permission is set.
 command-permission-op = 2
@@ -30,10 +30,19 @@ command-permission-op = 2
 "/hsphere" = "worldedit.generation.sphere"
 "/cyl" = "worldedit.generation.cylinder"
 "/hcyl" = "worldedit.generation.cylinder"
+"/pyramid" = "worldedit.generation.pyramid"
+"/hpyramid" = "worldedit.generation.pyramid"
+"/count" = "worldedit.analysis.count"
+"/distr" = "worldedit.analysis.distr"
+"/stack" = "worldedit.region.stack"
+"/move" = "worldedit.region.move"
 "/copy" = "worldedit.clipboard.copy"
 "/cut" = "worldedit.clipboard.cut"
 "/paste" = "worldedit.clipboard.paste"
 "/rotate" = "worldedit.clipboard.rotate"
+"/flip" = "worldedit.clipboard.flip"
+"/brush" = ["worldedit.brush.sphere", "worldedit.brush.cylinder"]
+"/br" = ["worldedit.brush.sphere", "worldedit.brush.cylinder"]
 "/undo" = ["worldedit.history.undo", "worldedit.history.undo.self"]
 "/redo" = ["worldedit.history.redo", "worldedit.history.redo.self"]
 "/cancel" = "worldedit.cancel"

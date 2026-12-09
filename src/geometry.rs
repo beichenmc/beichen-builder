@@ -1,6 +1,6 @@
 //! Procedural region geometry (`//walls`, `//faces`, `//sphere`, `//hsphere`,
-//! `//cyl`, `//hcyl`) producing bounded `(BlockPos, BlockState)` lists for
-//! `RegionOp::SetBlocks`.
+//! `//cyl`, `//hcyl`, `//pyramid`, `//hpyramid`) producing bounded
+//! `(BlockPos, BlockState)` lists for `RegionOp::SetBlocks`.
 
 use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
@@ -15,6 +15,9 @@ pub const MAX_RADIUS: f64 = 128.0;
 
 /// Maximum height accepted for cylinders.
 pub const MAX_CYL_HEIGHT: i32 = 512;
+
+/// Maximum height/size accepted for pyramids.
+pub const MAX_PYRAMID_SIZE: i32 = 128;
 
 /// Tiny SplitMix64 PRNG for deterministic weighted pattern sampling.
 struct SplitMix64(u64);
@@ -311,6 +314,62 @@ pub fn cylinder(center: Pos, rx: f64, rz: f64, height: i32, hollow: bool, cap: u
     Ok(out)
 }
 
+/// Filled or hollow square pyramid centered at `center` with height `size`
+/// (layer `dy = 0..size` has half-width `size - 1 - dy`).
+pub fn pyramid(center: Pos, size: i32, hollow: bool, cap: u64) -> Result<Vec<Pos>, String> {
+    if size <= 0 {
+        return Err("Pyramid size must be at least 1.".into());
+    }
+    if size > MAX_PYRAMID_SIZE {
+        return Err(format!("Pyramid size exceeds the maximum ({MAX_PYRAMID_SIZE})."));
+    }
+
+    let mut total: u64 = 0;
+    for dy in 0..size {
+        let r = (size - 1 - dy) as u64;
+        let layer = if hollow {
+            if r == 0 { 1 } else { 8 * r }
+        } else {
+            let side = 2 * r + 1;
+            side * side
+        };
+        total = total.saturating_add(layer);
+    }
+    if total > cap {
+        return Err(format!("Too many blocks in pyramid: {total} (max {cap})."));
+    }
+
+    let mut out = Vec::with_capacity(total as usize);
+    for dy in 0..size {
+        let Some(y) = center.y.checked_add(dy) else {
+            return Err("Pyramid coordinate overflow.".into());
+        };
+        let r = size - 1 - dy;
+        for dz in -r..=r {
+            let Some(z) = center.z.checked_add(dz) else {
+                return Err("Pyramid coordinate overflow.".into());
+            };
+            if !hollow || dz == -r || dz == r {
+                for dx in -r..=r {
+                    let Some(x) = center.x.checked_add(dx) else {
+                        return Err("Pyramid coordinate overflow.".into());
+                    };
+                    out.push(Pos { x, y, z });
+                }
+            } else {
+                let (Some(x_min), Some(x_max)) = (center.x.checked_sub(r), center.x.checked_add(r)) else {
+                    return Err("Pyramid coordinate overflow.".into());
+                };
+                out.push(Pos { x: x_min, y, z });
+                if r != 0 {
+                    out.push(Pos { x: x_max, y, z });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +465,30 @@ mod tests {
         );
         let stones = a.iter().filter(|(_, s)| s == "stone").count();
         assert!((700..=800).contains(&stones), "expected ~750 stones, got {stones}");
+    }
+
+    #[test]
+    fn pyramid_solid_hollow_and_bounds() {
+        let c = Pos { x: 0, y: 64, z: 0 };
+        // Size 1 -> single apex block.
+        assert_eq!(pyramid(c, 1, false, 100).unwrap(), vec![c]);
+        assert_eq!(pyramid(c, 1, true, 100).unwrap(), vec![c]);
+
+        // Size 3: layers 5x5 (25) + 3x3 (9) + 1x1 (1) = 35 solid.
+        // Hollow: 16 + 8 + 1 = 25.
+        let solid = pyramid(c, 3, false, 1000).unwrap();
+        let hollow = pyramid(c, 3, true, 1000).unwrap();
+        assert_eq!(solid.len(), 35);
+        assert_eq!(hollow.len(), 25);
+        assert_eq!(solid.iter().map(|p| p.y).max(), Some(66));
+        assert!(!hollow.contains(&c), "hollow pyramid base interior must be empty");
+        assert!(hollow.contains(&Pos { x: 0, y: 66, z: 0 }), "hollow pyramid keeps apex");
+
+        let unique: HashSet<(i32, i32, i32)> = hollow.iter().map(|p| (p.x, p.y, p.z)).collect();
+        assert_eq!(unique.len(), 25);
+
+        assert!(pyramid(c, 0, false, 100).is_err());
+        assert!(pyramid(c, MAX_PYRAMID_SIZE + 1, false, 1_000_000).is_err());
+        assert!(pyramid(c, 3, false, 34).is_err());
     }
 }

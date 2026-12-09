@@ -3,7 +3,7 @@
 [package]
 name = "builder"
 description = "Independent Rust/WASM region-editing plugin for BeichenMC (//wand, //pos1, //set, //copy, //paste, //undo, //schem) over paced region jobs."
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false

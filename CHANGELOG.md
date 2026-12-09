@@ -2,6 +2,15 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.3.0] - 2026-12-09
+
+### Added
+- Clipboard mirroring (`//flip [direction]`, `worldedit.clipboard.flip`) reversing cells, origin offset, block-entity relative coordinates, and directional block-state properties (`facing`, `half`, `hinge`, `type`, `shape`, `rotation`, `orientation`, directional connections).
+- Procedural pyramid generation (`//pyramid`, `//hpyramid`, `worldedit.generation.pyramid`) with size and block caps.
+- Item-bound brush system (`//brush` / `//br sphere|cyl|none|info`, `worldedit.brush.sphere`, `worldedit.brush.cylinder`) painting at the targeted block on right-click via paced `SetBlocks` jobs.
+- Selection analysis and bulk transform commands: `//count <mask>`, `//distr [-d]`, `//stack <count> [direction] [-a] [-s]`, and `//move <count> [direction] [leave-pattern] [-a] [-s]` with bounded `world.get-blocks` reads and unloaded-chunk validation.
+- Expanded tab completion and 11 new unit tests covering clipboard flipping, pyramids, brushes, mask counting, block distribution, stacking, and overlapping moves.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

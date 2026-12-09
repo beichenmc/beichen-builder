@@ -13,8 +13,11 @@
 //! Config: `plugins/builder/config.yml` (`wand_item`, `max_blocks`).
 
 mod bindings;
+mod brush;
+mod clipboard;
 mod geometry;
 mod pattern;
+mod region;
 mod schem;
 mod selection;
 
@@ -25,7 +28,7 @@ use serde::Deserialize;
 
 use bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
 use bindings::beichenmc::plugin::events::{
-    self, Event, EventKind, InteractAction, PlayerInteractEvent, RegionJobFinishedEvent,
+    self, Event, EventKind, Hand, InteractAction, PlayerInteractEvent, RegionJobFinishedEvent,
 };
 use bindings::beichenmc::plugin::region_jobs::{
     self, ClipboardVolume, CopyOp, FillOp, JobKind, PasteOp, RegionOp, ReplaceOp,
@@ -52,10 +55,17 @@ const NODE_REGION_WALLS: &str = "worldedit.region.walls";
 const NODE_REGION_FACES: &str = "worldedit.region.faces";
 const NODE_GEN_SPHERE: &str = "worldedit.generation.sphere";
 const NODE_GEN_CYLINDER: &str = "worldedit.generation.cylinder";
+const NODE_GEN_PYRAMID: &str = "worldedit.generation.pyramid";
 const NODE_CLIP_COPY: &str = "worldedit.clipboard.copy";
 const NODE_CLIP_CUT: &str = "worldedit.clipboard.cut";
 const NODE_CLIP_PASTE: &str = "worldedit.clipboard.paste";
 const NODE_CLIP_ROTATE: &str = "worldedit.clipboard.rotate";
+const NODE_CLIP_FLIP: &str = "worldedit.clipboard.flip";
+const NODE_COUNT: &str = "worldedit.analysis.count";
+const NODE_DISTR: &str = "worldedit.analysis.distr";
+const NODE_STACK: &str = "worldedit.region.stack";
+const NODE_MOVE: &str = "worldedit.region.move";
+const NODES_BRUSH: &[&str] = &["worldedit.brush.sphere", "worldedit.brush.cylinder"];
 const NODES_UNDO: &[&str] = &["worldedit.history.undo", "worldedit.history.undo.self"];
 const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.self"];
 const NODES_SCHEM_SAVE: &[&str] = &["worldedit.schematic.save", "worldedit.clipboard.save"];
@@ -66,10 +76,11 @@ const NODE_CANCEL: &str = "worldedit.cancel";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 28] = [
+const COMMANDS: [&str; 37] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
-    "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/copy", "/cut",
-    "/paste", "/rotate", "/undo", "/redo", "/cancel", "/schem",
+    "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid",
+    "/hpyramid", "/count", "/distr", "/stack", "/move", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush",
+    "/br", "/undo", "/redo", "/cancel", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -107,6 +118,8 @@ struct State {
     selections: BTreeMap<String, Selection>,
     /// Active (queued or running) region job ids by owner uuid.
     active_jobs: BTreeMap<String, Vec<u64>>,
+    /// Bound brushes by player uuid -> item registry name.
+    brushes: BTreeMap<String, BTreeMap<String, brush::Brush>>,
 }
 
 /// Never held across a host call: a host call can re-enter the guest (a job
@@ -119,6 +132,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
         config: Config::default(),
         selections: BTreeMap::new(),
         active_jobs: BTreeMap::new(),
+        brushes: BTreeMap::new(),
     });
     f(state)
 }
@@ -526,6 +540,138 @@ fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_pyramid(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
+    require(uuid, NODE_GEN_PYRAMID)?;
+    let usage =
+        if hollow { "Usage: //hpyramid <pattern> <size>" } else { "Usage: //pyramid <pattern> <size>" };
+    let (Some(pat_str), Some(size_str)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    let pattern = pattern::parse(pat_str)?;
+    let size: i32 = size_str.parse().map_err(|_| format!("Invalid pyramid size '{size_str}'."))?;
+    let (center, world) = here(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::pyramid(center, size, hollow, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x5059_5241));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Generating pyramid ({n} block(s))..."));
+    Ok(())
+}
+
+fn read_selection_states(uuid: &str) -> Result<(String, Pos, Pos, Vec<Pos>, Vec<String>), String> {
+    let (world, min, max) = raw_selection(uuid)?;
+    let read_cap = region::effective_read_cap(config().max_blocks);
+    let positions = region::box_positions(min, max, read_cap)?;
+    let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
+    let states = world::get_blocks(&world, &wit_positions);
+    region::validate_read_states(&states, positions.len())?;
+    Ok((world, min, max, positions, states))
+}
+
+fn cmd_count(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_COUNT)?;
+    let mask_str = args.first().ok_or("Usage: //count <mask>")?;
+    let mask = pattern::parse_mask(mask_str)?;
+    let (_, _, _, _, states) = read_selection_states(uuid)?;
+    let matched = region::count_matching(&states, &mask);
+    reply(Some(uuid), &format!("Counted {matched} matching block(s) out of {}.", states.len()));
+    Ok(())
+}
+
+fn cmd_distr(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_DISTR)?;
+    let separate_states = args.iter().any(|a| a == "-d");
+    let (_, _, _, _, states) = read_selection_states(uuid)?;
+    let entries = region::distribution(&states, separate_states);
+    for line in region::format_distribution(&entries, states.len() as u64, 15) {
+        reply(Some(uuid), &line);
+    }
+    Ok(())
+}
+
+fn cmd_stack(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_STACK)?;
+    let usage = "Usage: //stack <count> [direction] [-a] [-s]";
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let mut skip_air = false;
+    let mut shift_sel = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-a" => skip_air = true,
+            "-s" => shift_sel = true,
+            other => positional.push(other),
+        }
+    }
+    let count: i32 = positional.first().ok_or(usage)?.parse().map_err(|_| usage)?;
+    let dir = match positional.get(1) {
+        Some(tok) => Direction::parse(tok, yaw, pitch)?,
+        None => Direction::from_look(yaw, pitch),
+    };
+    let (world, min, max, positions, states) = read_selection_states(uuid)?;
+    let write_cap = geometry::effective_cap(config().max_blocks);
+    let (changes, (last_min, last_max)) =
+        region::build_stack(min, max, &positions, &states, dir, count, skip_air, write_cap)?;
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    if shift_sel {
+        update_selection(uuid, &world, last_min, last_max);
+    }
+    reply(Some(uuid), &format!("Stacking {count} time(s) {} ({n} block(s))...", dir.name()));
+    Ok(())
+}
+
+fn cmd_move(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_MOVE)?;
+    let usage = "Usage: //move <count> [direction] [leave-pattern] [-a] [-s]";
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let mut skip_air = false;
+    let mut shift_sel = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-a" => skip_air = true,
+            "-s" => shift_sel = true,
+            other => positional.push(other),
+        }
+    }
+    let count: i32 = positional.first().ok_or(usage)?.parse().map_err(|_| usage)?;
+    let (dir, leave_str) = match positional.get(1) {
+        Some(tok) => match Direction::parse(tok, yaw, pitch) {
+            Ok(d) => (d, positional.get(2).copied()),
+            Err(_) if positional.len() == 2 => (Direction::from_look(yaw, pitch), Some(*tok)),
+            Err(e) => return Err(e),
+        },
+        None => (Direction::from_look(yaw, pitch), None),
+    };
+    let leave_pattern = match leave_str {
+        Some(pat) => pattern::parse(pat)?,
+        None => pattern::parse("minecraft:air")?,
+    };
+    let (world, min, max, positions, states) = read_selection_states(uuid)?;
+    let write_cap = geometry::effective_cap(config().max_blocks);
+    let (changes, (dest_min, dest_max)) = region::build_move(
+        min,
+        max,
+        &positions,
+        &states,
+        dir,
+        count,
+        skip_air,
+        &leave_pattern,
+        shape_seed(min, 0x4d4f_5645),
+        write_cap,
+    )?;
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    if shift_sel {
+        update_selection(uuid, &world, dest_min, dest_max);
+    }
+    reply(Some(uuid), &format!("Moving {count} block(s) {} ({n} block(s) queued)...", dir.name()));
+    Ok(())
+}
+
 fn cmd_copy(uuid: &str, cut: bool) -> Result<(), String> {
     require(uuid, if cut { NODE_CLIP_CUT } else { NODE_CLIP_COPY })?;
     let (origin, _) = here(uuid)?;
@@ -566,6 +712,77 @@ fn cmd_rotate(uuid: &str, args: &[String]) -> Result<(), String> {
     region_jobs::rotate_clipboard(uuid, turns)?;
     reply(Some(uuid), &format!("Rotated the clipboard by {}°.", u32::from(turns) * 90));
     Ok(())
+}
+
+fn cmd_flip(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_CLIP_FLIP)?;
+    let (_, _, yaw, pitch) = here_full(uuid)?;
+    let dir = match args.first() {
+        Some(token) => Direction::parse(token, yaw, pitch)?,
+        None => Direction::from_look(yaw, pitch),
+    };
+    let axis = clipboard::Axis::from_direction(dir);
+    let clip = region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
+    let flipped = clipboard::flip(&clip, axis)?;
+    region_jobs::set_clipboard(uuid, &flipped)?;
+    reply(Some(uuid), &format!("Flipped the clipboard ({}).", axis.name()));
+    Ok(())
+}
+
+fn held_brush_item(uuid: &str) -> Result<String, String> {
+    let stack = inventory::held_item(uuid).ok_or("Hold an item in your main hand to bind a brush.")?;
+    let name = inventory::item_name(&stack).ok_or("Hold an item in your main hand to bind a brush.")?;
+    if name == "minecraft:air" {
+        return Err("Hold an item in your main hand to bind a brush.".into());
+    }
+    if name == wand_name(&config().wand_item) {
+        return Err("Cannot bind a brush to the selection wand.".into());
+    }
+    Ok(name)
+}
+
+fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
+    require_any(uuid, NODES_BRUSH)?;
+    match brush::parse_args(args)? {
+        brush::BrushCommand::Bind(b) => {
+            require(uuid, b.permission_node())?;
+            let item = held_brush_item(uuid)?;
+            let desc = b.describe();
+            with_state(|s| {
+                s.brushes.entry(uuid.to_string()).or_default().insert(item.clone(), b);
+            });
+            reply(Some(uuid), &format!("Bound {desc} to {item}."));
+            Ok(())
+        }
+        brush::BrushCommand::Unbind => {
+            let item = held_brush_item(uuid)?;
+            let removed = with_state(|s| {
+                s.brushes.get_mut(uuid).and_then(|map| map.remove(&item)).is_some()
+            });
+            if removed {
+                reply(Some(uuid), &format!("Unbound brush from {item}."));
+            } else {
+                reply(Some(uuid), &format!("No brush bound to {item}."));
+            }
+            Ok(())
+        }
+        brush::BrushCommand::Info => {
+            let bound: Vec<(String, String)> = with_state(|s| {
+                s.brushes
+                    .get(uuid)
+                    .map(|m| m.iter().map(|(k, v)| (k.clone(), v.describe())).collect())
+                    .unwrap_or_default()
+            });
+            if bound.is_empty() {
+                reply(Some(uuid), "No brushes bound.");
+            } else {
+                for (item, desc) in bound {
+                    reply(Some(uuid), &format!("{item}: {desc}"));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn cmd_history(uuid: &str, forward: bool) -> Result<(), String> {
@@ -691,6 +908,44 @@ fn wand_click(e: &mut PlayerInteractEvent) {
     reply(Some(&uuid), &msg);
 }
 
+/// Brush: right-clicking air or a block with a bound item paints the brush shape
+/// at the targeted block via a paced `SetBlocks` job.
+fn brush_click(e: &mut PlayerInteractEvent) {
+    if !matches!(e.action, InteractAction::RightClickAir | InteractAction::RightClickBlock) {
+        return;
+    }
+    if matches!(e.hand, Some(Hand::OffHand)) {
+        return;
+    }
+    let Some(item) = e.item.as_deref() else { return };
+    let Some(item_name) = inventory::item_name(item) else { return };
+    let uuid = e.player.clone();
+    let Some(b) = with_state(|s| s.brushes.get(&uuid).and_then(|m| m.get(&item_name)).cloned()) else {
+        return;
+    };
+    if !allowed(&uuid, b.permission_node()) {
+        return;
+    }
+    let Some(world) = player::world_of(&uuid) else { return };
+    let target = match e.action {
+        InteractAction::RightClickBlock => e.pos.clone().or_else(|| player::get_target_block_exact(&uuid, brush::BRUSH_RANGE)),
+        _ => player::get_target_block_exact(&uuid, brush::BRUSH_RANGE),
+    };
+    let Some(target) = target else {
+        e.cancelled = true;
+        reply(Some(&uuid), "No block in sight.");
+        return;
+    };
+    let center = Pos { x: target.x, y: target.y, z: target.z };
+    let cap = geometry::effective_cap(config().max_blocks);
+    let seed = shape_seed(center, 0x4252_5553);
+    e.cancelled = true;
+    match b.generate(center, cap, seed).and_then(|blocks| submit(&uuid, &world, RegionOp::SetBlocks(blocks))) {
+        Ok(()) => {}
+        Err(err) => reply(Some(&uuid), &err),
+    }
+}
+
 fn job_finished(e: &RegionJobFinishedEvent) {
     forget_job(&e.owner, e.job_id);
     reply(Some(&e.owner), &finished_message(e.kind, e.changed, e.cancelled));
@@ -715,13 +970,21 @@ impl Guest for Builder {
             }),
             None => Config::default(),
         };
-        *STATE.lock() = Some(State { config, selections: BTreeMap::new(), active_jobs: BTreeMap::new() });
+        *STATE.lock() = Some(State {
+            config,
+            selections: BTreeMap::new(),
+            active_jobs: BTreeMap::new(),
+            brushes: BTreeMap::new(),
+        });
     }
 
     fn on_event(_handler: u32, event: Event) -> Event {
         match event {
             Event::PlayerInteract(mut e) => {
                 wand_click(&mut e);
+                if !e.cancelled {
+                    brush_click(&mut e);
+                }
                 Event::PlayerInteract(e)
             }
             Event::RegionJobFinished(e) => {
@@ -759,10 +1022,18 @@ impl Guest for Builder {
                 "/hsphere" => cmd_sphere(&uuid, &args, true),
                 "/cyl" => cmd_cyl(&uuid, &args, false),
                 "/hcyl" => cmd_cyl(&uuid, &args, true),
+                "/pyramid" => cmd_pyramid(&uuid, &args, false),
+                "/hpyramid" => cmd_pyramid(&uuid, &args, true),
+                "/count" => cmd_count(&uuid, &args),
+                "/distr" => cmd_distr(&uuid, &args),
+                "/stack" => cmd_stack(&uuid, &args),
+                "/move" => cmd_move(&uuid, &args),
                 "/copy" => cmd_copy(&uuid, false),
                 "/cut" => cmd_copy(&uuid, true),
                 "/paste" => cmd_paste(&uuid, &args),
                 "/rotate" => cmd_rotate(&uuid, &args),
+                "/flip" => cmd_flip(&uuid, &args),
+                "/brush" | "/br" => cmd_brush(&uuid, &args),
                 "/undo" => cmd_history(&uuid, false),
                 "/redo" => cmd_history(&uuid, true),
                 "/cancel" => cmd_cancel(&uuid),
@@ -816,7 +1087,23 @@ impl Guest for Builder {
             ("/rotate", 1) if require(&uuid, NODE_CLIP_ROTATE).is_ok() => {
                 filter_prefix(&["90", "180", "270", "-90"], prefix)
             }
+            ("/flip", 1) if require(&uuid, NODE_CLIP_FLIP).is_ok() => filter_prefix(DIRECTIONS, prefix),
             ("/paste", 1) if require(&uuid, NODE_CLIP_PASTE).is_ok() => filter_prefix(&["-a"], prefix),
+            ("/distr", 1) if require(&uuid, NODE_DISTR).is_ok() => filter_prefix(&["-d"], prefix),
+            ("/stack", 2) if require(&uuid, NODE_STACK).is_ok() => filter_prefix(DIRECTIONS, prefix),
+            ("/stack", 3 | 4) if require(&uuid, NODE_STACK).is_ok() => filter_prefix(&["-a", "-s"], prefix),
+            ("/move", 2) if require(&uuid, NODE_MOVE).is_ok() => filter_prefix(DIRECTIONS, prefix),
+            ("/move", 3 | 4) if require(&uuid, NODE_MOVE).is_ok() => filter_prefix(&["-a", "-s"], prefix),
+            ("/brush" | "/br", 1) if require_any(&uuid, NODES_BRUSH).is_ok() => {
+                filter_prefix(&["sphere", "cyl", "none", "info"], prefix)
+            }
+            ("/brush" | "/br", 2) if require_any(&uuid, NODES_BRUSH).is_ok() => {
+                if matches!(args[0].as_str(), "sphere" | "s" | "cyl" | "cylinder" | "c") {
+                    filter_prefix(&["-h"], prefix)
+                } else {
+                    Vec::new()
+                }
+            }
             ("/expand", 1) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(&["vert"], prefix),
             ("/expand", 2 | 3) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(DIRECTIONS, prefix),
             ("/contract", 2 | 3) if require(&uuid, NODE_CONTRACT).is_ok() => filter_prefix(DIRECTIONS, prefix),
