@@ -2,6 +2,11 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.3.1] - 2026-12-10
+
+### Changed
+- Fast-path wand interact checks using cached `wand_id`, drop unused `mc-data` dependency, and shrink release WASM binary and stack size.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
