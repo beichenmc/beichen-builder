@@ -23,6 +23,9 @@ use crate::bindings::beichenmc::plugin::types::BlockPos;
 /// Filename extension for Sponge schematics.
 const EXTENSION: &str = "schem";
 
+/// Minecraft 26.4 GA world/save data version (`DataVersion` tag in Sponge v3 schematics).
+const DATA_VERSION: i32 = 5136;
+
 /// The data-file directory the schematics live in (`storage` paths are
 /// relative to the plugin's data directory).
 pub const DIR: &str = "schematics";
@@ -99,7 +102,7 @@ pub fn encode(clip: &ClipboardVolume) -> Result<Vec<u8>, String> {
 
     let mut schem = Compound::new();
     schem.insert("Version", Tag::Int(3));
-    schem.insert("DataVersion", Tag::Int(mc_data::DATA_VERSION));
+    schem.insert("DataVersion", Tag::Int(DATA_VERSION));
     schem.insert(
         "Width",
         Tag::Short(i16::try_from(clip.width).map_err(|_| "Width too large".to_string())?),
