@@ -114,6 +114,8 @@ struct Selection {
 
 struct State {
     config: Config,
+    /// Pre-normalized wand item identifier (`minecraft:...`), avoids cloning `Config` on every click.
+    wand_id: String,
     /// Selections by player uuid.
     selections: BTreeMap<String, Selection>,
     /// Active (queued or running) region job ids by owner uuid.
@@ -128,11 +130,16 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = STATE.lock();
-    let state = guard.get_or_insert_with(|| State {
-        config: Config::default(),
-        selections: BTreeMap::new(),
-        active_jobs: BTreeMap::new(),
-        brushes: BTreeMap::new(),
+    let state = guard.get_or_insert_with(|| {
+        let config = Config::default();
+        let wand_id = wand_name(&config.wand_item);
+        State {
+            config,
+            wand_id,
+            selections: BTreeMap::new(),
+            active_jobs: BTreeMap::new(),
+            brushes: BTreeMap::new(),
+        }
     });
     f(state)
 }
@@ -895,17 +902,20 @@ fn wand_click(e: &mut PlayerInteractEvent) {
         _ => return,
     };
     let (Some(block), Some(item)) = (e.pos.as_ref(), e.item.as_deref()) else { return };
-    if inventory::item_name(item).as_deref() != Some(wand_name(&config().wand_item).as_str()) {
+    if item.is_empty() {
         return;
     }
-    let uuid = e.player.clone();
-    if !allowed(&uuid, NODE_SELECT) {
+    if !allowed(&e.player, NODE_SELECT) {
         return;
     }
-    let Some(world) = player::world_of(&uuid) else { return };
-    let msg = set_point(&uuid, &world, first, Pos { x: block.x, y: block.y, z: block.z });
+    let Some(item_id) = inventory::item_name(item) else { return };
+    if !with_state(|s| s.wand_id == item_id) {
+        return;
+    }
+    let Some(world) = player::world_of(&e.player) else { return };
+    let msg = set_point(&e.player, &world, first, Pos { x: block.x, y: block.y, z: block.z });
     e.cancelled = true;
-    reply(Some(&uuid), &msg);
+    reply(Some(&e.player), &msg);
 }
 
 /// Brush: right-clicking air or a block with a bound item paints the brush shape
@@ -970,8 +980,10 @@ impl Guest for Builder {
             }),
             None => Config::default(),
         };
+        let wand_id = wand_name(&config.wand_item);
         *STATE.lock() = Some(State {
             config,
+            wand_id,
             selections: BTreeMap::new(),
             active_jobs: BTreeMap::new(),
             brushes: BTreeMap::new(),
