@@ -2,6 +2,14 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- Guest-side mask negation (`!<mask>`) across `//count`, `//replace` (including 1-arg `//replace <pattern>` for non-air replacement), and item-bound brushes (`//mask [mask]`, `//brush mask [mask]`, `worldedit.brush.options.mask`).
+- Region geometry and terrain commands: `//center <pattern>` (`worldedit.region.center`), `//outline <pattern>` (alias for `//faces`), `//overlay <pattern>` (`worldedit.region.overlay`), `//naturalize` (`worldedit.region.naturalize`), and `//hollow [thickness] [pattern]` (`worldedit.region.hollow`).
+- World utility commands over bounded `world.get-blocks` scans and paced `SetBlocks` jobs: `//drain <radius> [-w]`, `//fixwater <radius>`, `//fixlava <radius>`, `//thaw <radius>`, and `//snow <radius>`.
+- 9 new native unit tests (43 total) covering negated masks, brush mask descriptions, selection center parity, overlay, naturalize, hollow BFS, and fluid/snow/thaw utilities.
+
 ## [0.3.1] - 2026-12-10
 
 ### Changed

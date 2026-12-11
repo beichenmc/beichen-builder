@@ -67,6 +67,24 @@ pub fn parse_mask(text: &str) -> Result<Vec<String>, String> {
     Ok(entries)
 }
 
+/// Guest-evaluated mask supporting an optional leading `!` negation
+/// (e.g. `stone,dirt` or `!air`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestMask {
+    pub negated: bool,
+    pub entries: Vec<String>,
+}
+
+/// Parse a guest-evaluated mask (`!air`, `stone,oak_log[axis=x]`).
+pub fn parse_guest_mask(text: &str) -> Result<GuestMask, String> {
+    let (negated, body) = match text.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let entries = parse_mask(body)?;
+    Ok(GuestMask { negated, entries })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +156,15 @@ mod tests {
         assert!(parse_mask("stone,").is_err());
         assert!(parse_mask("oak_log[axis=x").is_err());
         assert!(parse_mask("oak_log]axis=x").is_err());
+
+        let pos = parse_guest_mask("stone,dirt").unwrap();
+        assert!(!pos.negated);
+        assert_eq!(pos.entries, vec!["stone", "dirt"]);
+
+        let neg = parse_guest_mask("!air,cave_air").unwrap();
+        assert!(neg.negated);
+        assert_eq!(neg.entries, vec!["air", "cave_air"]);
+
+        assert!(parse_guest_mask("!").is_err());
     }
 }

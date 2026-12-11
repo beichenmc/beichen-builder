@@ -370,6 +370,32 @@ pub fn pyramid(center: Pos, size: i32, hollow: bool, cap: u64) -> Result<Vec<Pos
     Ok(out)
 }
 
+/// Geometric center block(s) of the normalized box `min..=max` (1, 2, 4, or 8
+/// blocks depending on whether each axis has odd or even extent).
+pub fn center(min: Pos, max: Pos) -> Vec<Pos> {
+    let axis = |lo: i32, hi: i32| -> Vec<i32> {
+        let sum = i64::from(lo) + i64::from(hi);
+        let mid = sum.div_euclid(2) as i32;
+        if sum.rem_euclid(2) == 0 {
+            vec![mid]
+        } else {
+            vec![mid, mid + 1]
+        }
+    };
+    let xs = axis(min.x, max.x);
+    let ys = axis(min.y, max.y);
+    let zs = axis(min.z, max.z);
+    let mut out = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    for &y in &ys {
+        for &z in &zs {
+            for &x in &xs {
+                out.push(Pos { x, y, z });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +516,28 @@ mod tests {
         assert!(pyramid(c, 0, false, 100).is_err());
         assert!(pyramid(c, MAX_PYRAMID_SIZE + 1, false, 1_000_000).is_err());
         assert!(pyramid(c, 3, false, 34).is_err());
+    }
+
+    #[test]
+    fn center_handles_odd_even_and_negative_axes() {
+        // 3x3x3 -> 1 center block.
+        assert_eq!(
+            center(Pos { x: 0, y: 0, z: 0 }, Pos { x: 2, y: 2, z: 2 }),
+            vec![Pos { x: 1, y: 1, z: 1 }]
+        );
+        // 4x3x3 -> 2 center blocks along X.
+        assert_eq!(
+            center(Pos { x: -4, y: 0, z: 0 }, Pos { x: -1, y: 2, z: 2 }),
+            vec![Pos { x: -3, y: 1, z: 1 }, Pos { x: -2, y: 1, z: 1 }]
+        );
+        // 2x2x2 -> 8 center blocks.
+        let eight = center(Pos { x: 0, y: 0, z: 0 }, Pos { x: 1, y: 1, z: 1 });
+        assert_eq!(eight.len(), 8);
+        // Extreme i32 bounds do not overflow.
+        let extreme = center(
+            Pos { x: i32::MIN, y: i32::MIN, z: i32::MIN },
+            Pos { x: i32::MAX, y: i32::MAX, z: i32::MAX },
+        );
+        assert_eq!(extreme.len(), 8);
     }
 }

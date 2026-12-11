@@ -2,11 +2,12 @@
 //! `//stack`, `//move`) built over bounded `world.get-blocks` reads and paced
 //! `RegionOp::SetBlocks` writes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::geometry;
+use crate::pattern::GuestMask;
 use crate::selection::{volume, Direction, Pos};
 
 /// Hard cap on synchronous `world.get-blocks` reads so a single tick never
@@ -80,12 +81,24 @@ pub fn matches_mask_entry(world_state: &str, mask_entry: &str) -> bool {
     m_props.iter().all(|req| w_props.contains(req))
 }
 
-/// Count how many states in `states` match any entry in `mask`.
-pub fn count_matching(states: &[String], mask: &[String]) -> u64 {
-    states
-        .iter()
-        .filter(|s| mask.iter().any(|entry| matches_mask_entry(s, entry)))
-        .count() as u64
+/// True when `world_state` matches a guest-evaluated mask (supporting leading `!` negation).
+pub fn matches_guest_mask(world_state: &str, mask: &GuestMask) -> bool {
+    let matched = mask.entries.iter().any(|entry| matches_mask_entry(world_state, entry));
+    if mask.negated { !matched } else { matched }
+}
+
+/// Filter `positions` to those whose corresponding block state in `states` matches `mask`.
+pub fn filter_positions_by_mask(positions: Vec<Pos>, states: &[String], mask: &GuestMask) -> Vec<Pos> {
+    positions
+        .into_iter()
+        .zip(states.iter())
+        .filter_map(|(pos, state)| matches_guest_mask(state, mask).then_some(pos))
+        .collect()
+}
+
+/// Count how many states in `states` match `mask`.
+pub fn count_matching(states: &[String], mask: &GuestMask) -> u64 {
+    states.iter().filter(|s| matches_guest_mask(s, mask)).count() as u64
 }
 
 /// Block distribution sorted descending by count, then ascending by name.
@@ -246,6 +259,194 @@ pub fn build_move(
     Ok((out, (dest_min, dest_max)))
 }
 
+/// Maximum shell thickness accepted by `//hollow`.
+pub const MAX_HOLLOW_THICKNESS: u32 = 32;
+
+/// Build the `SetBlocks` list for `//overlay <pattern>`.
+/// For each `(x, z)` column in `min..=max`, places a pattern block directly above
+/// the highest non-air block when that cell lies within the selection.
+pub fn build_overlay(
+    min: Pos,
+    max: Pos,
+    states: &[String],
+    pattern: &[WeightedState],
+    seed: u64,
+) -> Vec<(BlockPos, String)> {
+    let w = (max.x as i64 - min.x as i64 + 1) as usize;
+    let h = (max.y as i64 - min.y as i64 + 1) as usize;
+    let l = (max.z as i64 - min.z as i64 + 1) as usize;
+    let mut targets = Vec::new();
+    for lz in 0..l {
+        for lx in 0..w {
+            for ly in (0..h).rev() {
+                let idx = (ly * l + lz) * w + lx;
+                if !is_air(&states[idx]) {
+                    if ly + 1 < h {
+                        targets.push(Pos {
+                            x: min.x + lx as i32,
+                            y: min.y + (ly + 1) as i32,
+                            z: min.z + lz as i32,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    geometry::assign_pattern(targets, pattern, seed)
+}
+
+fn is_naturalizable(state: &str) -> bool {
+    let (name, _) = split_state(state);
+    matches!(
+        name.as_str(),
+        "minecraft:stone"
+            | "minecraft:dirt"
+            | "minecraft:grass_block"
+            | "minecraft:cobblestone"
+            | "minecraft:andesite"
+            | "minecraft:diorite"
+            | "minecraft:granite"
+            | "minecraft:deepslate"
+            | "minecraft:tuff"
+            | "minecraft:coarse_dirt"
+            | "minecraft:podzol"
+            | "minecraft:mycelium"
+    )
+}
+
+/// Build the `SetBlocks` list for `//naturalize`.
+/// Scans each `(x, z)` column top-down, turning exposed natural stone/dirt layers
+/// into 1 block of `grass_block`, 3 blocks of `dirt`, and `stone` below.
+pub fn build_naturalize(min: Pos, max: Pos, states: &[String]) -> Vec<(BlockPos, String)> {
+    let w = (max.x as i64 - min.x as i64 + 1) as usize;
+    let h = (max.y as i64 - min.y as i64 + 1) as usize;
+    let l = (max.z as i64 - min.z as i64 + 1) as usize;
+    let mut out = Vec::new();
+    for lz in 0..l {
+        for lx in 0..w {
+            let mut depth: u32 = 0;
+            for ly in (0..h).rev() {
+                let idx = (ly * l + lz) * w + lx;
+                let state = &states[idx];
+                if is_air(state) {
+                    depth = 0;
+                    continue;
+                }
+                if is_naturalizable(state) {
+                    let target = match depth {
+                        0 => "minecraft:grass_block",
+                        1..=3 => "minecraft:dirt",
+                        _ => "minecraft:stone",
+                    };
+                    if state != target {
+                        out.push((
+                            Pos { x: min.x + lx as i32, y: min.y + ly as i32, z: min.z + lz as i32 }.wit(),
+                            target.to_string(),
+                        ));
+                    }
+                }
+                depth = depth.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Build the `SetBlocks` list for `//hollow [thickness] [pattern]`.
+/// Preserves a `thickness`-block outer shell around air and the selection boundary,
+/// replacing deeper interior non-air blocks with `pattern` (default `minecraft:air`).
+pub fn build_hollow(
+    min: Pos,
+    max: Pos,
+    states: &[String],
+    thickness: u32,
+    pattern: &[WeightedState],
+    seed: u64,
+) -> Result<Vec<(BlockPos, String)>, String> {
+    if thickness == 0 || thickness > MAX_HOLLOW_THICKNESS {
+        return Err(format!("Hollow thickness must be between 1 and {MAX_HOLLOW_THICKNESS}."));
+    }
+    let w = (max.x as i64 - min.x as i64 + 1) as usize;
+    let h = (max.y as i64 - min.y as i64 + 1) as usize;
+    let l = (max.z as i64 - min.z as i64 + 1) as usize;
+    let total = w * h * l;
+    let mut dist = vec![u32::MAX; total];
+    let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+
+    // Phase 1: all air cells have distance 0.
+    for ly in 0..h {
+        for lz in 0..l {
+            for lx in 0..w {
+                let idx = (ly * l + lz) * w + lx;
+                if is_air(&states[idx]) {
+                    dist[idx] = 0;
+                    queue.push_back((lx, ly, lz));
+                }
+            }
+        }
+    }
+    // Phase 2: non-air cells on the selection boundary have distance 1.
+    for ly in 0..h {
+        for lz in 0..l {
+            for lx in 0..w {
+                let on_edge = lx == 0 || lx + 1 == w || ly == 0 || ly + 1 == h || lz == 0 || lz + 1 == l;
+                if !on_edge {
+                    continue;
+                }
+                let idx = (ly * l + lz) * w + lx;
+                if dist[idx] == u32::MAX {
+                    dist[idx] = 1;
+                    queue.push_back((lx, ly, lz));
+                }
+            }
+        }
+    }
+
+    while let Some((lx, ly, lz)) = queue.pop_front() {
+        let d = dist[(ly * l + lz) * w + lx];
+        if d >= thickness {
+            continue;
+        }
+        let nd = d + 1;
+        let neighbors = [
+            (lx.wrapping_sub(1), ly, lz, lx > 0),
+            (lx + 1, ly, lz, lx + 1 < w),
+            (lx, ly.wrapping_sub(1), lz, ly > 0),
+            (lx, ly + 1, lz, ly + 1 < h),
+            (lx, ly, lz.wrapping_sub(1), lz > 0),
+            (lx, ly, lz + 1, lz + 1 < l),
+        ];
+        for (nx, ny, nz, ok) in neighbors {
+            if !ok {
+                continue;
+            }
+            let nidx = (ny * l + nz) * w + nx;
+            if nd < dist[nidx] {
+                dist[nidx] = nd;
+                queue.push_back((nx, ny, nz));
+            }
+        }
+    }
+
+    let mut targets = Vec::new();
+    for ly in 0..h {
+        for lz in 0..l {
+            for lx in 0..w {
+                let idx = (ly * l + lz) * w + lx;
+                if !is_air(&states[idx]) && dist[idx] > thickness {
+                    targets.push(Pos {
+                        x: min.x + lx as i32,
+                        y: min.y + ly as i32,
+                        z: min.z + lz as i32,
+                    });
+                }
+            }
+        }
+    }
+    Ok(geometry::assign_pattern(targets, pattern, seed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,10 +459,23 @@ mod tests {
             "minecraft:oak_stairs[facing=south,half=bottom]".to_string(),
             "minecraft:air".to_string(),
         ];
-        assert_eq!(count_matching(&states, &["stone".into()]), 1);
-        assert_eq!(count_matching(&states, &["minecraft:oak_stairs".into()]), 2);
-        assert_eq!(count_matching(&states, &["oak_stairs[facing=north]".into()]), 1);
-        assert_eq!(count_matching(&states, &["stone".into(), "air".into()]), 2);
+        let m = |s: &str| crate::pattern::parse_guest_mask(s).unwrap();
+        assert_eq!(count_matching(&states, &m("stone")), 1);
+        assert_eq!(count_matching(&states, &m("minecraft:oak_stairs")), 2);
+        assert_eq!(count_matching(&states, &m("oak_stairs[facing=north]")), 1);
+        assert_eq!(count_matching(&states, &m("stone,air")), 2);
+        assert_eq!(count_matching(&states, &m("!air")), 3);
+        assert_eq!(count_matching(&states, &m("!stone,air")), 2);
+        let positions = vec![
+            Pos { x: 0, y: 0, z: 0 },
+            Pos { x: 1, y: 0, z: 0 },
+            Pos { x: 2, y: 0, z: 0 },
+            Pos { x: 3, y: 0, z: 0 },
+        ];
+        let kept = filter_positions_by_mask(positions, &states, &m("!air"));
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0], Pos { x: 0, y: 0, z: 0 });
+        assert_eq!(kept[2], Pos { x: 2, y: 0, z: 0 });
         assert!(is_air("minecraft:cave_air"));
         assert!(!is_air("minecraft:stone"));
     }
@@ -330,5 +544,69 @@ mod tests {
         assert_eq!(by_x[&1], "minecraft:stone");
         assert_eq!(by_x[&2], "minecraft:dirt");
         assert_eq!(by_x[&3], "minecraft:sand");
+    }
+
+    #[test]
+    fn overlay_places_above_highest_non_air_in_each_column() {
+        // 2x3x1 box: x=0 has stone at y=0, air at y=1..=2; x=1 has stone at y=0..=2 (full).
+        let min = Pos { x: 0, y: 0, z: 0 };
+        let max = Pos { x: 1, y: 2, z: 0 };
+        // Order: (y=0,x=0), (y=0,x=1), (y=1,x=0), (y=1,x=1), (y=2,x=0), (y=2,x=1)
+        let states = vec![
+            "minecraft:stone".into(),
+            "minecraft:stone".into(),
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+        ];
+        let pat = vec![WeightedState { weight: 1.0, state: "minecraft:snow".into() }];
+        let changes = build_overlay(min, max, &states, &pat, 7);
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].0.x, changes[0].0.y, changes[0].0.z), (0, 1, 0));
+        assert_eq!(changes[0].1, "minecraft:snow");
+    }
+
+    #[test]
+    fn naturalize_layers_grass_dirt_stone_and_preserves_ores() {
+        // 1x6x1 column of stone with coal_ore at y=3.
+        let min = Pos { x: 0, y: 0, z: 0 };
+        let max = Pos { x: 0, y: 5, z: 0 };
+        let states = vec![
+            "minecraft:dirt".into(),     // y=0 (depth 5 -> stone)
+            "minecraft:stone".into(),    // y=1 (depth 4 -> stone, unchanged)
+            "minecraft:stone".into(),    // y=2 (depth 3 -> dirt)
+            "minecraft:coal_ore".into(), // y=3 (depth 2 -> untouched)
+            "minecraft:stone".into(),    // y=4 (depth 1 -> dirt)
+            "minecraft:stone".into(),    // y=5 (depth 0 -> grass_block)
+        ];
+        let changes = build_naturalize(min, max, &states);
+        let by_y: BTreeMap<i32, &str> = changes.iter().map(|(p, s)| (p.y, s.as_str())).collect();
+        assert_eq!(by_y.get(&5), Some(&"minecraft:grass_block"));
+        assert_eq!(by_y.get(&4), Some(&"minecraft:dirt"));
+        assert_eq!(by_y.get(&3), None);
+        assert_eq!(by_y.get(&2), Some(&"minecraft:dirt"));
+        assert_eq!(by_y.get(&1), None);
+        assert_eq!(by_y.get(&0), Some(&"minecraft:stone"));
+    }
+
+    #[test]
+    fn hollow_preserves_shell_and_hollows_interior() {
+        let min = Pos { x: 0, y: 0, z: 0 };
+        let max = Pos { x: 2, y: 2, z: 2 }; // 3x3x3 solid stone
+        let states = vec!["minecraft:stone".to_string(); 27];
+        let air = vec![WeightedState { weight: 1.0, state: "minecraft:air".into() }];
+
+        let changes = build_hollow(min, max, &states, 1, &air, 1).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].0.x, changes[0].0.y, changes[0].0.z), (1, 1, 1));
+        assert_eq!(changes[0].1, "minecraft:air");
+
+        // Thickness 2 on a 3x3x3 cube leaves no interior to hollow.
+        assert!(build_hollow(min, max, &states, 2, &air, 1).unwrap().is_empty());
+
+        // Invalid thickness rejected.
+        assert!(build_hollow(min, max, &states, 0, &air, 1).is_err());
+        assert!(build_hollow(min, max, &states, MAX_HOLLOW_THICKNESS + 1, &air, 1).is_err());
     }
 }

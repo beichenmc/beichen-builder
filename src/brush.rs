@@ -31,6 +31,8 @@ pub struct Brush {
     pub shape: BrushShape,
     pub pattern: Vec<WeightedState>,
     pub pattern_text: String,
+    pub mask: Option<pattern::GuestMask>,
+    pub mask_text: Option<String>,
 }
 
 impl Brush {
@@ -42,28 +44,37 @@ impl Brush {
     }
 
     pub fn describe(&self) -> String {
+        let mask_suffix = match &self.mask_text {
+            Some(m) => format!(", mask={m}"),
+            None => String::new(),
+        };
         match self.shape {
             BrushShape::Sphere { radius, hollow } => {
                 let kind = if hollow { "hollow sphere" } else { "sphere" };
-                format!("{kind} brush (pattern={}, radius={radius})", self.pattern_text)
+                format!("{kind} brush (pattern={}, radius={radius}{mask_suffix})", self.pattern_text)
             }
             BrushShape::Cylinder { radius, height, hollow } => {
                 let kind = if hollow { "hollow cylinder" } else { "cylinder" };
-                format!("{kind} brush (pattern={}, radius={radius}, height={height})", self.pattern_text)
+                format!("{kind} brush (pattern={}, radius={radius}, height={height}{mask_suffix})", self.pattern_text)
+            }
+        }
+    }
+
+    /// Generate the candidate block positions for painting this brush at `center`.
+    pub fn positions(&self, center: Pos, cap: u64) -> Result<Vec<Pos>, String> {
+        match self.shape {
+            BrushShape::Sphere { radius, hollow } => {
+                geometry::sphere(center, radius, radius, radius, hollow, cap)
+            }
+            BrushShape::Cylinder { radius, height, hollow } => {
+                geometry::cylinder(center, radius, radius, height, hollow, cap)
             }
         }
     }
 
     /// Generate the `(BlockPos, BlockState)` list for painting this brush at `center`.
     pub fn generate(&self, center: Pos, cap: u64, seed: u64) -> Result<Vec<(BlockPos, String)>, String> {
-        let positions = match self.shape {
-            BrushShape::Sphere { radius, hollow } => {
-                geometry::sphere(center, radius, radius, radius, hollow, cap)?
-            }
-            BrushShape::Cylinder { radius, height, hollow } => {
-                geometry::cylinder(center, radius, radius, height, hollow, cap)?
-            }
-        };
+        let positions = self.positions(center, cap)?;
         Ok(geometry::assign_pattern(positions, &self.pattern, seed))
     }
 }
@@ -72,6 +83,7 @@ pub enum BrushCommand {
     Bind(Brush),
     Unbind,
     Info,
+    Mask(Option<(pattern::GuestMask, String)>),
 }
 
 fn parse_radius(s: &str) -> Result<f64, String> {
@@ -85,13 +97,17 @@ fn parse_radius(s: &str) -> Result<f64, String> {
     Ok(r)
 }
 
-/// Parse `//brush <sphere|cyl|none|info> ...` arguments.
+/// Parse `//brush <sphere|cyl|mask|none|info> ...` arguments.
 pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
-    let usage = "Usage: //brush <sphere|cyl|none|info> [-h] <pattern> [radius] [height]";
+    let usage = "Usage: //brush <sphere|cyl|mask|none|info> [-h] <pattern> [radius] [height]";
     let sub = args.first().map(|s| s.to_ascii_lowercase());
     match sub.as_deref() {
         Some("none" | "unbind" | "clear") => Ok(BrushCommand::Unbind),
         Some("info") => Ok(BrushCommand::Info),
+        Some("mask") => match args.get(1) {
+            None => Ok(BrushCommand::Mask(None)),
+            Some(m) => Ok(BrushCommand::Mask(Some((pattern::parse_guest_mask(m)?, m.clone())))),
+        },
         Some("sphere" | "s") => {
             let mut rest = &args[1..];
             let mut hollow = false;
@@ -109,6 +125,8 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 shape: BrushShape::Sphere { radius, hollow },
                 pattern: pat,
                 pattern_text: pat_str.clone(),
+                mask: None,
+                mask_text: None,
             }))
         }
         Some("cyl" | "cylinder" | "c") => {
@@ -138,6 +156,8 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 shape: BrushShape::Cylinder { radius, height, hollow },
                 pattern: pat,
                 pattern_text: pat_str.clone(),
+                mask: None,
+                mask_text: None,
             }))
         }
         _ => Err(usage.into()),
@@ -187,6 +207,15 @@ mod tests {
 
         assert!(matches!(parse_args(&s(&["none"])).unwrap(), BrushCommand::Unbind));
         assert!(matches!(parse_args(&s(&["info"])).unwrap(), BrushCommand::Info));
+        assert!(matches!(parse_args(&s(&["mask"])).unwrap(), BrushCommand::Mask(None)));
+        match parse_args(&s(&["mask", "!air"])).unwrap() {
+            BrushCommand::Mask(Some((mask, text))) => {
+                assert!(mask.negated);
+                assert_eq!(mask.entries, vec!["air"]);
+                assert_eq!(text, "!air");
+            }
+            _ => panic!("expected Mask(Some)"),
+        }
     }
 
     #[test]
@@ -201,11 +230,15 @@ mod tests {
 
     #[test]
     fn brush_generate_emits_bounded_blocks() {
-        let BrushCommand::Bind(b) = parse_args(&s(&["sphere", "stone", "2"])).unwrap() else {
+        let BrushCommand::Bind(mut b) = parse_args(&s(&["sphere", "stone", "2"])).unwrap() else {
             panic!("expected Bind");
         };
         let blocks = b.generate(Pos { x: 0, y: 64, z: 0 }, 10_000, 123).unwrap();
         assert!(!blocks.is_empty());
         assert!(blocks.iter().all(|(_, state)| state == "stone"));
+
+        b.mask = Some(pattern::parse_guest_mask("!air").unwrap());
+        b.mask_text = Some("!air".into());
+        assert!(b.describe().contains("mask=!air"));
     }
 }

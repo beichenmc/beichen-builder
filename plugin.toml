@@ -2,7 +2,7 @@
 # The roots carry the double-slash convention: `//set stone` is the root `/set`, and `/rotate` stays vanilla's.
 # Config: plugins/builder/config.yml (`wand_item`, `max_blocks`).
 # Schematics: plugins/builder/schematics/<name>.schem.
-commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br", "/undo", "/redo", "/cancel", "/schem"]
+commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem"]
 
 # Match the guest's op >= 2 fallback when no permission is set.
 command-permission-op = 2
@@ -26,6 +26,11 @@ command-permission-op = 2
 "/replace" = "worldedit.region.replace"
 "/walls" = "worldedit.region.walls"
 "/faces" = "worldedit.region.faces"
+"/outline" = "worldedit.region.faces"
+"/center" = "worldedit.region.center"
+"/overlay" = "worldedit.region.overlay"
+"/naturalize" = "worldedit.region.naturalize"
+"/hollow" = "worldedit.region.hollow"
 "/sphere" = "worldedit.generation.sphere"
 "/hsphere" = "worldedit.generation.sphere"
 "/cyl" = "worldedit.generation.cylinder"
@@ -36,13 +41,19 @@ command-permission-op = 2
 "/distr" = "worldedit.analysis.distr"
 "/stack" = "worldedit.region.stack"
 "/move" = "worldedit.region.move"
+"/drain" = "worldedit.drain"
+"/fixwater" = "worldedit.fixwater"
+"/fixlava" = "worldedit.fixlava"
+"/thaw" = "worldedit.thaw"
+"/snow" = "worldedit.snow"
 "/copy" = "worldedit.clipboard.copy"
 "/cut" = "worldedit.clipboard.cut"
 "/paste" = "worldedit.clipboard.paste"
 "/rotate" = "worldedit.clipboard.rotate"
 "/flip" = "worldedit.clipboard.flip"
-"/brush" = ["worldedit.brush.sphere", "worldedit.brush.cylinder"]
-"/br" = ["worldedit.brush.sphere", "worldedit.brush.cylinder"]
+"/brush" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.options.mask"]
+"/br" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.options.mask"]
+"/mask" = "worldedit.brush.options.mask"
 "/undo" = ["worldedit.history.undo", "worldedit.history.undo.self"]
 "/redo" = ["worldedit.history.redo", "worldedit.history.redo.self"]
 "/cancel" = "worldedit.cancel"
