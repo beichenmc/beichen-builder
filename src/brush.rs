@@ -9,10 +9,14 @@ use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::geometry;
 use crate::pattern;
+use crate::region;
 use crate::selection::Pos;
 
 /// Maximum brush radius to keep interactive right-click jobs responsive.
 pub const MAX_BRUSH_RADIUS: f64 = 32.0;
+
+/// Maximum smooth brush radius (cube half-extent around targeted block).
+pub const MAX_SMOOTH_BRUSH_RADIUS: i32 = 16;
 
 /// Maximum brush cylinder height.
 pub const MAX_BRUSH_HEIGHT: i32 = 64;
@@ -24,6 +28,7 @@ pub const BRUSH_RANGE: f64 = 128.0;
 pub enum BrushShape {
     Sphere { radius: f64, hollow: bool },
     Cylinder { radius: f64, height: i32, hollow: bool },
+    Smooth { radius: i32, iterations: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +45,7 @@ impl Brush {
         match self.shape {
             BrushShape::Sphere { .. } => "worldedit.brush.sphere",
             BrushShape::Cylinder { .. } => "worldedit.brush.cylinder",
+            BrushShape::Smooth { .. } => "worldedit.brush.smooth",
         }
     }
 
@@ -57,6 +63,9 @@ impl Brush {
                 let kind = if hollow { "hollow cylinder" } else { "cylinder" };
                 format!("{kind} brush (pattern={}, radius={radius}, height={height}{mask_suffix})", self.pattern_text)
             }
+            BrushShape::Smooth { radius, iterations } => {
+                format!("smooth brush (radius={radius}, iterations={iterations}{mask_suffix})")
+            }
         }
     }
 
@@ -69,6 +78,7 @@ impl Brush {
             BrushShape::Cylinder { radius, height, hollow } => {
                 geometry::cylinder(center, radius, radius, height, hollow, cap)
             }
+            BrushShape::Smooth { .. } => Ok(Vec::new()),
         }
     }
 
@@ -97,9 +107,9 @@ fn parse_radius(s: &str) -> Result<f64, String> {
     Ok(r)
 }
 
-/// Parse `//brush <sphere|cyl|mask|none|info> ...` arguments.
+/// Parse `//brush <sphere|cyl|smooth|mask|none|info> ...` arguments.
 pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
-    let usage = "Usage: //brush <sphere|cyl|mask|none|info> [-h] <pattern> [radius] [height]";
+    let usage = "Usage: //brush <sphere|cyl|smooth|mask|none|info> ...";
     let sub = args.first().map(|s| s.to_ascii_lowercase());
     match sub.as_deref() {
         Some("none" | "unbind" | "clear") => Ok(BrushCommand::Unbind),
@@ -108,6 +118,34 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
             None => Ok(BrushCommand::Mask(None)),
             Some(m) => Ok(BrushCommand::Mask(Some((pattern::parse_guest_mask(m)?, m.clone())))),
         },
+        Some("smooth" | "sm") => {
+            let radius: i32 = match args.get(1) {
+                Some(r) => r.parse().map_err(|_| format!("Invalid smooth brush radius '{r}'."))?,
+                None => 2,
+            };
+            if radius <= 0 || radius > MAX_SMOOTH_BRUSH_RADIUS {
+                return Err(format!(
+                    "Smooth brush radius must be between 1 and {MAX_SMOOTH_BRUSH_RADIUS}."
+                ));
+            }
+            let iterations: u32 = match args.get(2) {
+                Some(i) => i.parse().map_err(|_| format!("Invalid smooth iterations '{i}'."))?,
+                None => 1,
+            };
+            if iterations == 0 || iterations > region::MAX_SMOOTH_ITERATIONS {
+                return Err(format!(
+                    "Smooth iterations must be between 1 and {}.",
+                    region::MAX_SMOOTH_ITERATIONS
+                ));
+            }
+            Ok(BrushCommand::Bind(Brush {
+                shape: BrushShape::Smooth { radius, iterations },
+                pattern: Vec::new(),
+                pattern_text: String::new(),
+                mask: None,
+                mask_text: None,
+            }))
+        }
         Some("sphere" | "s") => {
             let mut rest = &args[1..];
             let mut hollow = false;
@@ -226,6 +264,25 @@ mod tests {
         assert!(parse_args(&s(&["sphere", "stone", "-1"])).is_err());
         assert!(parse_args(&s(&["cyl", "stone", "3", "0"])).is_err());
         assert!(parse_args(&s(&["cyl", "stone", "3", "200"])).is_err());
+        assert!(parse_args(&s(&["smooth", "0"])).is_err());
+        assert!(parse_args(&s(&["smooth", "99"])).is_err());
+        assert!(parse_args(&s(&["smooth", "3", "0"])).is_err());
+        assert!(parse_args(&s(&["smooth", "3", "99"])).is_err());
+    }
+
+    #[test]
+    fn parse_smooth_brush() {
+        let BrushCommand::Bind(b) = parse_args(&s(&["smooth", "4", "2"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        assert!(matches!(b.shape, BrushShape::Smooth { radius: 4, iterations: 2 }));
+        assert_eq!(b.permission_node(), "worldedit.brush.smooth");
+        assert!(b.describe().contains("smooth brush (radius=4, iterations=2)"));
+
+        let BrushCommand::Bind(def) = parse_args(&s(&["smooth"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        assert!(matches!(def.shape, BrushShape::Smooth { radius: 2, iterations: 1 }));
     }
 
     #[test]

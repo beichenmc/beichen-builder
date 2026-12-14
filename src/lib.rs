@@ -58,11 +58,18 @@ const NODE_REGION_CENTER: &str = "worldedit.region.center";
 const NODE_REGION_OVERLAY: &str = "worldedit.region.overlay";
 const NODE_REGION_NATURALIZE: &str = "worldedit.region.naturalize";
 const NODE_REGION_HOLLOW: &str = "worldedit.region.hollow";
+const NODE_REGION_SMOOTH: &str = "worldedit.region.smooth";
+const NODE_REGION_LINE: &str = "worldedit.region.line";
 const NODE_DRAIN: &str = "worldedit.drain";
 const NODE_FIXWATER: &str = "worldedit.fixwater";
 const NODE_FIXLAVA: &str = "worldedit.fixlava";
 const NODE_THAW: &str = "worldedit.thaw";
 const NODE_SNOW: &str = "worldedit.snow";
+const NODE_GREEN: &str = "worldedit.green";
+const NODE_EXTINGUISH: &str = "worldedit.extinguish";
+const NODE_REMOVENEAR: &str = "worldedit.removenear";
+const NODE_REMOVEABOVE: &str = "worldedit.removeabove";
+const NODE_REMOVEBELOW: &str = "worldedit.removebelow";
 const NODE_GEN_SPHERE: &str = "worldedit.generation.sphere";
 const NODE_GEN_CYLINDER: &str = "worldedit.generation.cylinder";
 const NODE_GEN_PYRAMID: &str = "worldedit.generation.pyramid";
@@ -76,7 +83,12 @@ const NODE_DISTR: &str = "worldedit.analysis.distr";
 const NODE_STACK: &str = "worldedit.region.stack";
 const NODE_MOVE: &str = "worldedit.region.move";
 const NODE_BRUSH_MASK: &str = "worldedit.brush.options.mask";
-const NODES_BRUSH: &[&str] = &["worldedit.brush.sphere", "worldedit.brush.cylinder", NODE_BRUSH_MASK];
+const NODES_BRUSH: &[&str] = &[
+    "worldedit.brush.sphere",
+    "worldedit.brush.cylinder",
+    "worldedit.brush.smooth",
+    NODE_BRUSH_MASK,
+];
 const NODES_UNDO: &[&str] = &["worldedit.history.undo", "worldedit.history.undo.self"];
 const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.self"];
 const NODES_SCHEM_SAVE: &[&str] = &["worldedit.schematic.save", "worldedit.clipboard.save"];
@@ -87,12 +99,13 @@ const NODE_CANCEL: &str = "worldedit.cancel";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 48] = [
+const COMMANDS: [&str; 56] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
     "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow",
-    "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move",
-    "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush",
-    "/br", "/mask", "/undo", "/redo", "/cancel", "/schem",
+    "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr",
+    "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/extinguish", "/ex",
+    "/removenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br",
+    "/mask", "/undo", "/redo", "/cancel", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -245,8 +258,8 @@ fn set_point(uuid: &str, world: &str, first: bool, pos: Pos) -> String {
     format!("{which} position set to ({}, {}, {}){count}.", pos.x, pos.y, pos.z)
 }
 
-/// The player's selection in their current world, without enforcing `max_blocks`.
-fn raw_selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
+/// The player's raw `(pos1, pos2)` selection endpoints in their current world.
+fn raw_selection_points(uuid: &str) -> Result<(String, Pos, Pos), String> {
     let (_, world) = here(uuid)?;
     let points = with_state(|s| {
         s.selections.get(uuid).and_then(|sel| match (sel.pos1, sel.pos2, &sel.world) {
@@ -258,6 +271,12 @@ fn raw_selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
     if sel_world != world {
         return Err("Your selection is in another world.".into());
     }
+    Ok((world, a, b))
+}
+
+/// The player's selection in their current world, without enforcing `max_blocks`.
+fn raw_selection(uuid: &str) -> Result<(String, Pos, Pos), String> {
+    let (world, a, b) = raw_selection_points(uuid)?;
     let (min, max) = corners(a, b);
     Ok((world, min, max))
 }
@@ -879,6 +898,135 @@ fn cmd_snow(uuid: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_smooth(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_SMOOTH)?;
+    let (iterations, mask) = match args {
+        [] => (1u32, None),
+        [first] => match first.parse::<u32>() {
+            Ok(it) => (it, None),
+            Err(_) => (1u32, Some(pattern::parse_guest_mask(first)?)),
+        },
+        [first, second, ..] => {
+            let it: u32 = first.parse().map_err(|_| format!("Invalid iteration count '{first}'."))?;
+            let m = pattern::parse_guest_mask(second)?;
+            (it, Some(m))
+        }
+    };
+    let (world, min, max, _, states) = read_selection_states(uuid)?;
+    let changes = region::build_smooth(min, max, &states, iterations, mask.as_ref())?;
+    if changes.is_empty() {
+        reply(Some(uuid), "Selection is already smooth.");
+        return Ok(());
+    }
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Smoothing terrain ({n} block(s), {iterations} pass(es))..."));
+    Ok(())
+}
+
+fn cmd_line(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REGION_LINE)?;
+    let usage = "Usage: //line <pattern> [thickness]";
+    let pat_str = args.first().ok_or(usage)?;
+    let pattern = pattern::parse(pat_str)?;
+    let thickness: i32 = match args.get(1) {
+        Some(t) => t.parse().map_err(|_| format!("Invalid line thickness '{t}'."))?,
+        None => 0,
+    };
+    let (world, pos1, pos2) = raw_selection_points(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::line(pos1, pos2, thickness, cap)?;
+    let n = positions.len();
+    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(pos1, 0x4c49_4e45));
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Drawing line ({n} block(s))..."));
+    Ok(())
+}
+
+fn cmd_green(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_GREEN)?;
+    let usage = "Usage: //green <radius> [-f]";
+    let mut include_coarse = false;
+    let mut radius_str: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-f" => include_coarse = true,
+            other if radius_str.is_none() => radius_str = Some(other),
+            _ => return Err(usage.into()),
+        }
+    }
+    let radius = util::parse_radius(radius_str.ok_or(usage)?)?;
+    let (world, _, columns, y_lo, y_hi, states) = scan_around_player(uuid, radius)?;
+    let changes = util::build_green(&columns, y_lo, y_hi, &states, include_coarse);
+    if changes.is_empty() {
+        reply(Some(uuid), "No exposed dirt found to grass.");
+        return Ok(());
+    }
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Greening {n} dirt block(s)..."));
+    Ok(())
+}
+
+fn cmd_extinguish(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_EXTINGUISH)?;
+    let radius = match args.first() {
+        Some(r) => util::parse_radius(r)?,
+        None => 40,
+    };
+    let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
+    let changes = util::build_extinguish(&positions, &states);
+    if changes.is_empty() {
+        reply(Some(uuid), "No fire found to extinguish.");
+        return Ok(());
+    }
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Extinguishing {n} fire block(s)..."));
+    Ok(())
+}
+
+fn cmd_removenear(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REMOVENEAR)?;
+    let usage = "Usage: //removenear <mask> [radius]";
+    let mask_str = args.first().ok_or(usage)?;
+    let mask = pattern::parse_guest_mask(mask_str)?;
+    let radius = match args.get(1) {
+        Some(r) => util::parse_radius(r)?,
+        None => 10,
+    };
+    let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
+    let changes = util::build_removenear(&positions, &states, &mask);
+    if changes.is_empty() {
+        reply(Some(uuid), "No matching blocks found nearby.");
+        return Ok(());
+    }
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Removing {n} matching block(s)..."));
+    Ok(())
+}
+
+fn cmd_remove_vertical(uuid: &str, args: &[String], above: bool) -> Result<(), String> {
+    require(uuid, if above { NODE_REMOVEABOVE } else { NODE_REMOVEBELOW })?;
+    let size: i32 = match args.first() {
+        Some(s) => s.parse().map_err(|_| format!("Invalid size '{s}'."))?,
+        None => 1,
+    };
+    let height: Option<i32> = match args.get(1) {
+        Some(h) => Some(h.parse().map_err(|_| format!("Invalid height '{h}'."))?),
+        None => None,
+    };
+    let (center, world) = here(uuid)?;
+    let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
+    let (min, max) = util::vertical_remove_box(center, size, height, above, min_y, max_y_excl, config().max_blocks)?;
+    let air = pattern::parse("minecraft:air")?;
+    submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern: air }))?;
+    let dir_label = if above { "above" } else { "below" };
+    reply(Some(uuid), &format!("Removing blocks {dir_label} ({} block(s))...", volume(min, max)));
+    Ok(())
+}
+
 fn cmd_copy(uuid: &str, cut: bool) -> Result<(), String> {
     require(uuid, if cut { NODE_CLIP_CUT } else { NODE_CLIP_COPY })?;
     let (origin, _) = here(uuid)?;
@@ -1187,21 +1335,56 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     let cap = geometry::effective_cap(cfg_max);
     let seed = shape_seed(center, 0x4252_5553);
     e.cancelled = true;
-    let blocks = match &b.mask {
-        None => b.generate(center, cap, seed),
-        Some(mask) => {
-            let read_cap = region::effective_read_cap(cfg_max);
-            b.positions(center, cap.min(read_cap)).and_then(|positions| {
-                let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
-                let states = world::get_blocks(&world, &wit_positions);
-                region::validate_read_states(&states, positions.len())?;
-                let filtered = region::filter_positions_by_mask(positions, &states, mask);
-                Ok(geometry::assign_pattern(filtered, &b.pattern, seed))
-            })
+    let blocks = match b.shape {
+        brush::BrushShape::Smooth { radius, iterations } => {
+            let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
+            let y_lo = center.y.saturating_sub(radius).max(min_y);
+            let y_hi = center.y.saturating_add(radius).min(max_y_excl.saturating_sub(1));
+            if y_lo > y_hi {
+                Err("Brush area is outside world build height.".into())
+            } else {
+                let min = Pos {
+                    x: center.x.saturating_sub(radius),
+                    y: y_lo,
+                    z: center.z.saturating_sub(radius),
+                };
+                let max = Pos {
+                    x: center.x.saturating_add(radius),
+                    y: y_hi,
+                    z: center.z.saturating_add(radius),
+                };
+                let read_cap = region::effective_read_cap(cfg_max);
+                region::box_positions(min, max, cap.min(read_cap)).and_then(|positions| {
+                    let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
+                    let states = world::get_blocks(&world, &wit_positions);
+                    region::validate_read_states(&states, positions.len())?;
+                    region::build_smooth(min, max, &states, iterations, b.mask.as_ref())
+                })
+            }
         }
+        _ => match &b.mask {
+            None => b.generate(center, cap, seed),
+            Some(mask) => {
+                let read_cap = region::effective_read_cap(cfg_max);
+                b.positions(center, cap.min(read_cap)).and_then(|positions| {
+                    let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
+                    let states = world::get_blocks(&world, &wit_positions);
+                    region::validate_read_states(&states, positions.len())?;
+                    let filtered = region::filter_positions_by_mask(positions, &states, mask);
+                    Ok(geometry::assign_pattern(filtered, &b.pattern, seed))
+                })
+            }
+        },
     };
     match blocks {
-        Ok(blocks) if blocks.is_empty() => reply(Some(&uuid), "No blocks matched the brush mask."),
+        Ok(blocks) if blocks.is_empty() => {
+            let msg = if matches!(b.shape, brush::BrushShape::Smooth { .. }) {
+                "Area is already smooth."
+            } else {
+                "No blocks matched the brush mask."
+            };
+            reply(Some(&uuid), msg);
+        }
         Ok(blocks) => {
             if let Err(err) = submit(&uuid, &world, RegionOp::SetBlocks(blocks)) {
                 reply(Some(&uuid), &err);
@@ -1289,6 +1472,8 @@ impl Guest for Builder {
                 "/overlay" => cmd_overlay(&uuid, &args),
                 "/naturalize" => cmd_naturalize(&uuid),
                 "/hollow" => cmd_hollow(&uuid, &args),
+                "/smooth" => cmd_smooth(&uuid, &args),
+                "/line" => cmd_line(&uuid, &args),
                 "/sphere" => cmd_sphere(&uuid, &args, false),
                 "/hsphere" => cmd_sphere(&uuid, &args, true),
                 "/cyl" => cmd_cyl(&uuid, &args, false),
@@ -1304,6 +1489,11 @@ impl Guest for Builder {
                 "/fixlava" => cmd_fix_fluid(&uuid, &args, "minecraft:lava", NODE_FIXLAVA, "lava"),
                 "/thaw" => cmd_thaw(&uuid, &args),
                 "/snow" => cmd_snow(&uuid, &args),
+                "/green" => cmd_green(&uuid, &args),
+                "/extinguish" | "/ex" => cmd_extinguish(&uuid, &args),
+                "/removenear" => cmd_removenear(&uuid, &args),
+                "/removeabove" => cmd_remove_vertical(&uuid, &args, true),
+                "/removebelow" => cmd_remove_vertical(&uuid, &args, false),
                 "/copy" => cmd_copy(&uuid, false),
                 "/cut" => cmd_copy(&uuid, true),
                 "/paste" => cmd_paste(&uuid, &args),
@@ -1372,8 +1562,9 @@ impl Guest for Builder {
             ("/move", 2) if require(&uuid, NODE_MOVE).is_ok() => filter_prefix(DIRECTIONS, prefix),
             ("/move", 3 | 4) if require(&uuid, NODE_MOVE).is_ok() => filter_prefix(&["-a", "-s"], prefix),
             ("/drain", 1 | 2) if require(&uuid, NODE_DRAIN).is_ok() => filter_prefix(&["-w"], prefix),
+            ("/green", 1 | 2) if require(&uuid, NODE_GREEN).is_ok() => filter_prefix(&["-f"], prefix),
             ("/brush" | "/br", 1) if require_any(&uuid, NODES_BRUSH).is_ok() => {
-                filter_prefix(&["sphere", "cyl", "mask", "none", "info"], prefix)
+                filter_prefix(&["sphere", "cyl", "smooth", "mask", "none", "info"], prefix)
             }
             ("/brush" | "/br", 2) if require_any(&uuid, NODES_BRUSH).is_ok() => {
                 if matches!(args[0].as_str(), "sphere" | "s" | "cyl" | "cylinder" | "c") {

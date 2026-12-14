@@ -2,6 +2,14 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- Terrain heightmap smoothing command `//smooth [iterations] [mask]` (`worldedit.region.smooth`) and smooth brush `//brush smooth [radius] [iterations]` (`worldedit.brush.smooth`, compatible with `//mask`) using a 3x3 Gaussian-weighted filter that preserves surface strata.
+- 3D line geometry command `//line <pattern> [thickness]` (`worldedit.region.line`) rasterizing between raw `pos1` and `pos2` endpoints with optional spherical thickness radius and block caps.
+- World utility commands: `//green <radius> [-f]` (`worldedit.green`), `//extinguish <radius>` / `//ex <radius>` (`worldedit.extinguish`), `//removenear <mask> [radius]` (`worldedit.removenear`), `//removeabove [size] [height]` (`worldedit.removeabove`), and `//removebelow [size] [height]` (`worldedit.removebelow`).
+- Updated `plugin.toml` (56 commands), tab completion, and 5 new native unit tests (48 total).
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

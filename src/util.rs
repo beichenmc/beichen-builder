@@ -3,8 +3,9 @@
 //! `RegionOp::SetBlocks` writes.
 
 use crate::bindings::beichenmc::plugin::types::BlockPos;
+use crate::pattern::GuestMask;
 use crate::region;
-use crate::selection::Pos;
+use crate::selection::{volume, Pos};
 
 /// Maximum radius accepted for player-centered utility commands.
 pub const MAX_UTIL_RADIUS: i32 = 64;
@@ -221,6 +222,111 @@ pub fn build_snow(
     out
 }
 
+/// `//green <radius> [-f]`: convert exposed `minecraft:dirt` (and with `-f`,
+/// `minecraft:coarse_dirt`) with air directly above into `minecraft:grass_block`.
+pub fn build_green(
+    columns: &[(i32, i32)],
+    y_lo: i32,
+    y_hi: i32,
+    states: &[String],
+    include_coarse: bool,
+) -> Vec<(BlockPos, String)> {
+    let h = (i64::from(y_hi) - i64::from(y_lo) + 1) as usize;
+    let mut out = Vec::new();
+    for (col_idx, &(x, z)) in columns.iter().enumerate() {
+        let slice = &states[col_idx * h..(col_idx + 1) * h];
+        for ly in 0..h.saturating_sub(1) {
+            let state = &slice[ly];
+            let convertible = is_block(state, "minecraft:dirt")
+                || (include_coarse && is_block(state, "minecraft:coarse_dirt"));
+            if convertible && region::is_air(&slice[ly + 1]) {
+                out.push((Pos { x, y: y_lo + ly as i32, z }.wit(), "minecraft:grass_block".into()));
+            }
+        }
+    }
+    out
+}
+
+/// `//extinguish <radius>` / `//ex <radius>`: clear `minecraft:fire` and `minecraft:soul_fire`.
+pub fn build_extinguish(positions: &[Pos], states: &[String]) -> Vec<(BlockPos, String)> {
+    let mut out = Vec::new();
+    for (pos, state) in positions.iter().zip(states.iter()) {
+        if is_block(state, "minecraft:fire") || is_block(state, "minecraft:soul_fire") {
+            out.push((pos.wit(), "minecraft:air".into()));
+        }
+    }
+    out
+}
+
+/// `//removenear <mask> [radius]`: clear non-air blocks matching `mask`.
+pub fn build_removenear(
+    positions: &[Pos],
+    states: &[String],
+    mask: &GuestMask,
+) -> Vec<(BlockPos, String)> {
+    let mut out = Vec::new();
+    for (pos, state) in positions.iter().zip(states.iter()) {
+        if !region::is_air(state) && region::matches_guest_mask(state, mask) {
+            out.push((pos.wit(), "minecraft:air".into()));
+        }
+    }
+    out
+}
+
+/// Compute the fill box `(min, max)` for `//removeabove [size] [height]` and
+/// `//removebelow [size] [height]`. `size` is the horizontal radius + 1
+/// (`1` = 1x1 column, `2` = 3x3).
+pub fn vertical_remove_box(
+    center: Pos,
+    size: i32,
+    height: Option<i32>,
+    above: bool,
+    min_y: i32,
+    max_y_excl: i32,
+    cap: u64,
+) -> Result<(Pos, Pos), String> {
+    if size <= 0 || size > MAX_UTIL_RADIUS {
+        return Err(format!("Size must be between 1 and {MAX_UTIL_RADIUS}."));
+    }
+    if let Some(h) = height {
+        if h <= 0 {
+            return Err("Height must be at least 1.".into());
+        }
+    }
+    let half = size - 1;
+    let x_lo = center.x.checked_sub(half).ok_or("Coordinate overflow.")?;
+    let x_hi = center.x.checked_add(half).ok_or("Coordinate overflow.")?;
+    let z_lo = center.z.checked_sub(half).ok_or("Coordinate overflow.")?;
+    let z_hi = center.z.checked_add(half).ok_or("Coordinate overflow.")?;
+
+    let top_y = max_y_excl.saturating_sub(1);
+    let (y_lo, y_hi) = if above {
+        let start = center.y.max(min_y);
+        let end = match height {
+            Some(h) => center.y.saturating_add(h.saturating_sub(1)).min(top_y),
+            None => top_y,
+        };
+        (start, end)
+    } else {
+        let end = center.y.saturating_sub(1).min(top_y);
+        let start = match height {
+            Some(h) => center.y.saturating_sub(h).max(min_y),
+            None => min_y,
+        };
+        (start, end)
+    };
+    if y_lo > y_hi {
+        return Err("Target range is outside world build height.".into());
+    }
+    let min = Pos { x: x_lo, y: y_lo, z: z_lo };
+    let max = Pos { x: x_hi, y: y_hi, z: z_hi };
+    let total = volume(min, max);
+    if total > cap {
+        return Err(format!("Too many blocks to remove: {total} (max {cap})."));
+    }
+    Ok((min, max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +436,64 @@ mod tests {
         assert_eq!(snowed.len(), 2);
         assert_eq!((snowed[0].0.x, snowed[0].0.y, snowed[0].1.as_str()), (0, 1, "minecraft:snow"));
         assert_eq!((snowed[1].0.x, snowed[1].0.y, snowed[1].1.as_str()), (1, 0, "minecraft:ice"));
+    }
+
+    #[test]
+    fn green_extinguish_and_removenear_transform_expected_blocks() {
+        // Green: 2 columns, y=0..=2.
+        // col 0: dirt at y=0, air at y=1, dirt at y=2 (top boundary -> skipped)
+        // col 1: coarse_dirt at y=0, air at y=1, air at y=2
+        let cols = vec![(0, 0), (1, 0)];
+        let col_states = vec![
+            "minecraft:dirt".into(),
+            "minecraft:air".into(),
+            "minecraft:dirt".into(),
+            "minecraft:coarse_dirt".into(),
+            "minecraft:air".into(),
+            "minecraft:air".into(),
+        ];
+        let g = build_green(&cols, 0, 2, &col_states, false);
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].0.x, g[0].0.y, g[0].1.as_str()), (0, 0, "minecraft:grass_block"));
+
+        let g_force = build_green(&cols, 0, 2, &col_states, true);
+        assert_eq!(g_force.len(), 2);
+
+        // Extinguish: fire and soul_fire cleared, stone untouched.
+        let positions = vec![
+            Pos { x: 0, y: 0, z: 0 },
+            Pos { x: 1, y: 0, z: 0 },
+            Pos { x: 2, y: 0, z: 0 },
+        ];
+        let states = vec![
+            "minecraft:fire[age=3]".into(),
+            "minecraft:soul_fire".into(),
+            "minecraft:stone".into(),
+        ];
+        let ex = build_extinguish(&positions, &states);
+        assert_eq!(ex.len(), 2);
+        assert!(ex.iter().all(|(_, s)| s == "minecraft:air"));
+
+        // Removenear with negated mask: !stone removes fire and soul_fire but not air.
+        let mask = crate::pattern::parse_guest_mask("!stone").unwrap();
+        let rem = build_removenear(&positions, &states, &mask);
+        assert_eq!(rem.len(), 2);
+    }
+
+    #[test]
+    fn vertical_remove_box_handles_above_below_and_caps() {
+        let c = Pos { x: 10, y: 64, z: -5 };
+        let (min, max) = vertical_remove_box(c, 2, Some(5), true, -64, 320, 1000).unwrap();
+        assert_eq!(min, Pos { x: 9, y: 64, z: -6 });
+        assert_eq!(max, Pos { x: 11, y: 68, z: -4 });
+
+        let (min_b, max_b) = vertical_remove_box(c, 1, Some(10), false, -64, 320, 1000).unwrap();
+        assert_eq!(min_b, Pos { x: 10, y: 54, z: -5 });
+        assert_eq!(max_b, Pos { x: 10, y: 63, z: -5 });
+
+        // Reject invalid size, height, or volume cap.
+        assert!(vertical_remove_box(c, 0, None, true, -64, 320, 1000).is_err());
+        assert!(vertical_remove_box(c, 2, Some(0), true, -64, 320, 1000).is_err());
+        assert!(vertical_remove_box(c, 2, Some(5), true, -64, 320, 44).is_err());
     }
 }

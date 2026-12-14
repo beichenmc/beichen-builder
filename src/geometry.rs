@@ -2,6 +2,8 @@
 //! `//cyl`, `//hcyl`, `//pyramid`, `//hpyramid`) producing bounded
 //! `(BlockPos, BlockState)` lists for `RegionOp::SetBlocks`.
 
+use std::collections::HashSet;
+
 use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::selection::Pos;
@@ -18,6 +20,9 @@ pub const MAX_CYL_HEIGHT: i32 = 512;
 
 /// Maximum height/size accepted for pyramids.
 pub const MAX_PYRAMID_SIZE: i32 = 128;
+
+/// Maximum thickness (radius around centerline) accepted for `//line`.
+pub const MAX_LINE_THICKNESS: i32 = 16;
 
 /// Tiny SplitMix64 PRNG for deterministic weighted pattern sampling.
 struct SplitMix64(u64);
@@ -396,6 +401,72 @@ pub fn center(min: Pos, max: Pos) -> Vec<Pos> {
     out
 }
 
+/// 3D rasterized line segment from `from` to `to` with optional spherical
+/// `thickness` radius (`0` = 1-block-wide centerline).
+pub fn line(from: Pos, to: Pos, thickness: i32, cap: u64) -> Result<Vec<Pos>, String> {
+    if !(0..=MAX_LINE_THICKNESS).contains(&thickness) {
+        return Err(format!("Line thickness must be between 0 and {MAX_LINE_THICKNESS}."));
+    }
+    let dx = i64::from(to.x) - i64::from(from.x);
+    let dy = i64::from(to.y) - i64::from(from.y);
+    let dz = i64::from(to.z) - i64::from(from.z);
+    let steps = dx.abs().max(dy.abs()).max(dz.abs()) as u64;
+    if steps.saturating_add(1) > cap {
+        return Err(format!("Too many blocks in line (max {cap})."));
+    }
+
+    let mut offsets: Vec<(i32, i32, i32)> = Vec::new();
+    if thickness == 0 {
+        offsets.push((0, 0, 0));
+    } else {
+        let r_e = f64::from(thickness) + 0.5;
+        let r2 = r_e * r_e;
+        for oy in -thickness..=thickness {
+            for oz in -thickness..=thickness {
+                for ox in -thickness..=thickness {
+                    let d2 = f64::from(ox * ox + oy * oy + oz * oz);
+                    if d2 <= r2 {
+                        offsets.push((ox, oy, oz));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity((steps + 1) as usize);
+    let mut seen: HashSet<(i32, i32, i32)> = if thickness > 0 {
+        HashSet::new()
+    } else {
+        HashSet::with_capacity(0)
+    };
+
+    for i in 0..=steps {
+        let t = if steps == 0 { 0.0 } else { i as f64 / steps as f64 };
+        let cx = (f64::from(from.x) + (dx as f64) * t).round() as i64;
+        let cy = (f64::from(from.y) + (dy as f64) * t).round() as i64;
+        let cz = (f64::from(from.z) + (dz as f64) * t).round() as i64;
+        let (Ok(cx), Ok(cy), Ok(cz)) = (i32::try_from(cx), i32::try_from(cy), i32::try_from(cz)) else {
+            return Err("Line coordinate overflow.".into());
+        };
+        if thickness == 0 {
+            out.push(Pos { x: cx, y: cy, z: cz });
+        } else {
+            for &(ox, oy, oz) in &offsets {
+                let (Some(x), Some(y), Some(z)) = (cx.checked_add(ox), cy.checked_add(oy), cz.checked_add(oz)) else {
+                    return Err("Line coordinate overflow.".into());
+                };
+                if seen.insert((x, y, z)) {
+                    if out.len() as u64 >= cap {
+                        return Err(format!("Too many blocks in line (max {cap})."));
+                    }
+                    out.push(Pos { x, y, z });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,5 +610,30 @@ mod tests {
             Pos { x: i32::MAX, y: i32::MAX, z: i32::MAX },
         );
         assert_eq!(extreme.len(), 8);
+    }
+
+    #[test]
+    fn line_connects_endpoints_with_optional_thickness_and_caps() {
+        let a = Pos { x: 0, y: 0, z: 0 };
+        let b = Pos { x: 4, y: 2, z: 0 };
+        let thin = line(a, b, 0, 100).unwrap();
+        assert_eq!(thin.len(), 5);
+        assert_eq!(thin.first(), Some(&a));
+        assert_eq!(thin.last(), Some(&b));
+
+        // Same start and end produces 1 block.
+        assert_eq!(line(a, a, 0, 10).unwrap(), vec![a]);
+
+        // Thick line has unique positions and is larger than thin line.
+        let thick = line(a, b, 1, 10_000).unwrap();
+        assert!(thick.len() > thin.len());
+        let unique: HashSet<(i32, i32, i32)> = thick.iter().map(|p| (p.x, p.y, p.z)).collect();
+        assert_eq!(unique.len(), thick.len());
+
+        // Bounds & cap checks.
+        assert!(line(a, b, -1, 100).is_err());
+        assert!(line(a, b, MAX_LINE_THICKNESS + 1, 100).is_err());
+        assert!(line(a, b, 0, 4).is_err());
+        assert!(line(a, b, 1, 10).is_err());
     }
 }

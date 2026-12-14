@@ -262,6 +262,9 @@ pub fn build_move(
 /// Maximum shell thickness accepted by `//hollow`.
 pub const MAX_HOLLOW_THICKNESS: u32 = 32;
 
+/// Maximum smoothing passes accepted by `//smooth` and `//brush smooth`.
+pub const MAX_SMOOTH_ITERATIONS: u32 = 16;
+
 /// Build the `SetBlocks` list for `//overlay <pattern>`.
 /// For each `(x, z)` column in `min..=max`, places a pattern block directly above
 /// the highest non-air block when that cell lies within the selection.
@@ -447,6 +450,168 @@ pub fn build_hollow(
     Ok(geometry::assign_pattern(targets, pattern, seed))
 }
 
+fn subsurface_for<'a>(
+    states: &'a [String],
+    w: usize,
+    l: usize,
+    lx: usize,
+    lz: usize,
+    top_y: i32,
+) -> (&'a str, &'a str) {
+    let top_state = states[(top_y as usize * l + lz) * w + lx].as_str();
+    let sub_state = if top_y > 0 {
+        let below = states[((top_y - 1) as usize * l + lz) * w + lx].as_str();
+        if is_air(below) { top_state } else { below }
+    } else if matches_mask_entry(top_state, "minecraft:grass_block") {
+        "minecraft:dirt"
+    } else {
+        top_state
+    };
+    (top_state, sub_state)
+}
+
+/// Build the `SetBlocks` list for `//smooth [iterations] [mask]` and `//brush smooth`.
+/// Computes a 2D heightmap of the highest non-air block per `(x, z)` column,
+/// applies `iterations` passes of a 3x3 Gaussian-weighted filter over eligible
+/// columns, and raises or lowers columns while preserving surface strata.
+pub fn build_smooth(
+    min: Pos,
+    max: Pos,
+    states: &[String],
+    iterations: u32,
+    mask: Option<&GuestMask>,
+) -> Result<Vec<(BlockPos, String)>, String> {
+    if iterations == 0 || iterations > MAX_SMOOTH_ITERATIONS {
+        return Err(format!("Smooth iterations must be between 1 and {MAX_SMOOTH_ITERATIONS}."));
+    }
+    let w = (max.x as i64 - min.x as i64 + 1) as usize;
+    let h = (max.y as i64 - min.y as i64 + 1) as usize;
+    let l = (max.z as i64 - min.z as i64 + 1) as usize;
+    let cols = w * l;
+
+    let mut orig_y = vec![-1i32; cols];
+    let mut active = vec![true; cols];
+    for lz in 0..l {
+        for lx in 0..w {
+            let col = lz * w + lx;
+            for ly in (0..h).rev() {
+                let idx = (ly * l + lz) * w + lx;
+                if !is_air(&states[idx]) {
+                    orig_y[col] = ly as i32;
+                    if let Some(m) = mask {
+                        if !matches_guest_mask(&states[idx], m) {
+                            active[col] = false;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut heights: Vec<f64> = orig_y.iter().map(|&y| f64::from(y)).collect();
+    let mut next = heights.clone();
+    const KERNEL: [(isize, isize, f64); 9] = [
+        (-1, -1, 1.0), (0, -1, 2.0), (1, -1, 1.0),
+        (-1,  0, 2.0), (0,  0, 4.0), (1,  0, 2.0),
+        (-1,  1, 1.0), (0,  1, 2.0), (1,  1, 1.0),
+    ];
+
+    for _ in 0..iterations {
+        for lz in 0..l {
+            for lx in 0..w {
+                let col = lz * w + lx;
+                if !active[col] {
+                    continue;
+                }
+                let mut sum = 0.0;
+                let mut weight_sum = 0.0;
+                for &(dx, dz, weight) in &KERNEL {
+                    let nx = lx as isize + dx;
+                    let nz = lz as isize + dz;
+                    if nx < 0 || nx >= w as isize || nz < 0 || nz >= l as isize {
+                        continue;
+                    }
+                    let ncol = nz as usize * w + nx as usize;
+                    if !active[ncol] {
+                        continue;
+                    }
+                    sum += heights[ncol] * weight;
+                    weight_sum += weight;
+                }
+                if weight_sum > 0.0 {
+                    next[col] = sum / weight_sum;
+                }
+            }
+        }
+        std::mem::swap(&mut heights, &mut next);
+    }
+
+    let max_ly = h as i32 - 1;
+    let mut out = Vec::new();
+    for lz in 0..l {
+        for lx in 0..w {
+            let col = lz * w + lx;
+            if !active[col] {
+                continue;
+            }
+            let old_y = orig_y[col];
+            let target_y = (heights[col].round() as i32).clamp(-1, max_ly);
+            if target_y == old_y {
+                continue;
+            }
+            let wx = min.x + lx as i32;
+            let wz = min.z + lz as i32;
+
+            if target_y < old_y {
+                for ly in (target_y + 1)..=old_y {
+                    out.push((Pos { x: wx, y: min.y + ly, z: wz }.wit(), "minecraft:air".into()));
+                }
+                if target_y >= 0 && old_y >= 0 {
+                    let top_state = &states[(old_y as usize * l + lz) * w + lx];
+                    let current = &states[(target_y as usize * l + lz) * w + lx];
+                    if current != top_state {
+                        out.push((Pos { x: wx, y: min.y + target_y, z: wz }.wit(), top_state.clone()));
+                    }
+                }
+            } else {
+                // Raising column: pick surface + subsurface from self, or highest active neighbor.
+                let material = if old_y >= 0 {
+                    Some(subsurface_for(states, w, l, lx, lz, old_y))
+                } else {
+                    let mut best: Option<(i32, usize, usize)> = None;
+                    for &(dx, dz, _) in &KERNEL {
+                        let nx = lx as isize + dx;
+                        let nz = lz as isize + dz;
+                        if nx < 0 || nx >= w as isize || nz < 0 || nz >= l as isize {
+                            continue;
+                        }
+                        let (ux, uz) = (nx as usize, nz as usize);
+                        let ncol = uz * w + ux;
+                        if active[ncol] && orig_y[ncol] >= 0 {
+                            if best.is_none_or(|(by, _, _)| orig_y[ncol] > by) {
+                                best = Some((orig_y[ncol], ux, uz));
+                            }
+                        }
+                    }
+                    best.map(|(by, ux, uz)| subsurface_for(states, w, l, ux, uz, by))
+                };
+                let Some((top_state, sub_state)) = material else {
+                    continue;
+                };
+                if old_y >= 0 && top_state != sub_state {
+                    out.push((Pos { x: wx, y: min.y + old_y, z: wz }.wit(), sub_state.to_string()));
+                }
+                for ly in (old_y + 1)..target_y {
+                    out.push((Pos { x: wx, y: min.y + ly, z: wz }.wit(), sub_state.to_string()));
+                }
+                out.push((Pos { x: wx, y: min.y + target_y, z: wz }.wit(), top_state.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +773,42 @@ mod tests {
         // Invalid thickness rejected.
         assert!(build_hollow(min, max, &states, 0, &air, 1).is_err());
         assert!(build_hollow(min, max, &states, MAX_HOLLOW_THICKNESS + 1, &air, 1).is_err());
+    }
+
+    #[test]
+    fn smooth_flattens_spike_and_respects_mask() {
+        // 3x5x3 box: flat grass_block at y=0, with a 3-block stone/grass spike at (1, 1..=3, 1).
+        let min = Pos { x: 0, y: 0, z: 0 };
+        let max = Pos { x: 2, y: 4, z: 2 };
+        let mut states = vec!["minecraft:air".to_string(); 3 * 5 * 3];
+        let set = |states: &mut [String], x: usize, y: usize, z: usize, s: &str| {
+            states[(y * 3 + z) * 3 + x] = s.to_string();
+        };
+        for z in 0..3 {
+            for x in 0..3 {
+                set(&mut states, x, 0, z, "minecraft:grass_block");
+            }
+        }
+        set(&mut states, 1, 0, 1, "minecraft:stone");
+        set(&mut states, 1, 1, 1, "minecraft:dirt");
+        set(&mut states, 1, 2, 1, "minecraft:dirt");
+        set(&mut states, 1, 3, 1, "minecraft:grass_block");
+
+        let changes = build_smooth(min, max, &states, 1, None).unwrap();
+        assert!(!changes.is_empty());
+        // Center spike top (1,3,1) and (1,2,1) must be cleared to air, and (1,1,1) gets grass_block.
+        let by_pos: BTreeMap<(i32, i32, i32), &str> =
+            changes.iter().map(|(p, s)| ((p.x, p.y, p.z), s.as_str())).collect();
+        assert_eq!(by_pos.get(&(1, 3, 1)), Some(&"minecraft:air"));
+        assert_eq!(by_pos.get(&(1, 2, 1)), Some(&"minecraft:air"));
+        assert_eq!(by_pos.get(&(1, 1, 1)), Some(&"minecraft:grass_block"));
+
+        // With a mask excluding grass_block (only stone), nothing changes because all tops are grass_block.
+        let stone_mask = crate::pattern::parse_guest_mask("stone").unwrap();
+        assert!(build_smooth(min, max, &states, 1, Some(&stone_mask)).unwrap().is_empty());
+
+        // Invalid iteration counts rejected.
+        assert!(build_smooth(min, max, &states, 0, None).is_err());
+        assert!(build_smooth(min, max, &states, MAX_SMOOTH_ITERATIONS + 1, None).is_err());
     }
 }
