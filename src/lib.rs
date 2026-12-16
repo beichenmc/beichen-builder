@@ -66,8 +66,10 @@ const NODE_FIXLAVA: &str = "worldedit.fixlava";
 const NODE_THAW: &str = "worldedit.thaw";
 const NODE_SNOW: &str = "worldedit.snow";
 const NODE_GREEN: &str = "worldedit.green";
+const NODE_FLORA: &str = "worldedit.flora";
 const NODE_EXTINGUISH: &str = "worldedit.extinguish";
 const NODE_REMOVENEAR: &str = "worldedit.removenear";
+const NODE_REPLACENEAR: &str = "worldedit.replacenear";
 const NODE_REMOVEABOVE: &str = "worldedit.removeabove";
 const NODE_REMOVEBELOW: &str = "worldedit.removebelow";
 const NODE_GEN_SPHERE: &str = "worldedit.generation.sphere";
@@ -83,11 +85,16 @@ const NODE_DISTR: &str = "worldedit.analysis.distr";
 const NODE_STACK: &str = "worldedit.region.stack";
 const NODE_MOVE: &str = "worldedit.region.move";
 const NODE_BRUSH_MASK: &str = "worldedit.brush.options.mask";
+const NODE_BRUSH_SIZE: &str = "worldedit.brush.options.size";
+const NODE_BRUSH_MATERIAL: &str = "worldedit.brush.options.material";
 const NODES_BRUSH: &[&str] = &[
     "worldedit.brush.sphere",
     "worldedit.brush.cylinder",
     "worldedit.brush.smooth",
+    "worldedit.brush.clipboard",
     NODE_BRUSH_MASK,
+    NODE_BRUSH_SIZE,
+    NODE_BRUSH_MATERIAL,
 ];
 const NODES_UNDO: &[&str] = &["worldedit.history.undo", "worldedit.history.undo.self"];
 const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.self"];
@@ -99,13 +106,13 @@ const NODE_CANCEL: &str = "worldedit.cancel";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 56] = [
+const COMMANDS: [&str; 58] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
     "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow",
     "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr",
-    "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/extinguish", "/ex",
-    "/removenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br",
-    "/mask", "/undo", "/redo", "/cancel", "/schem",
+    "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/flora", "/extinguish", "/ex",
+    "/removenear", "/replacenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip",
+    "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -484,21 +491,51 @@ fn cmd_size(uuid: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_pattern(
+    uuid: &str,
+    positions: Vec<Pos>,
+    pat: &pattern::Pattern,
+    origin: Pos,
+    seed: u64,
+) -> Result<Vec<(bindings::beichenmc::plugin::types::BlockPos, String)>, String> {
+    match pat {
+        pattern::Pattern::Weighted(ws) => Ok(geometry::assign_pattern(positions, ws, seed)),
+        pattern::Pattern::Clipboard => {
+            let clip = region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
+            geometry::assign_clipboard(positions, &clip, origin)
+        }
+    }
+}
+
 fn cmd_set(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_SET)?;
-    let pattern = pattern::parse(args.first().ok_or("Usage: //set <pattern>")?)?;
-    let (world, min, max) = selection(uuid)?;
-    let n = volume(min, max);
-    submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern }))?;
-    reply(Some(uuid), &format!("Setting {n} block(s)..."));
-    Ok(())
+    let pat = pattern::parse_pattern(args.first().ok_or("Usage: //set <pattern>")?)?;
+    match pat {
+        pattern::Pattern::Weighted(pattern) => {
+            let (world, min, max) = selection(uuid)?;
+            let n = volume(min, max);
+            submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern }))?;
+            reply(Some(uuid), &format!("Setting {n} block(s)..."));
+            Ok(())
+        }
+        pattern::Pattern::Clipboard => {
+            let (world, min, max) = raw_selection(uuid)?;
+            let cap = geometry::effective_cap(config().max_blocks);
+            let positions = region::box_positions(min, max, cap)?;
+            let n = positions.len();
+            let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x5345_5420))?;
+            submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+            reply(Some(uuid), &format!("Setting {n} block(s) from clipboard..."));
+            Ok(())
+        }
+    }
 }
 
 fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_REPLACE)?;
     match args {
         [pat_str] => {
-            let pattern = pattern::parse(pat_str)?;
+            let pat = pattern::parse_pattern(pat_str)?;
             let mask = pattern::parse_guest_mask("!air,cave_air,void_air")?;
             let (world, min, _, positions, states) = read_selection_states(uuid)?;
             let matched = region::filter_positions_by_mask(positions, &states, &mask);
@@ -507,33 +544,34 @@ fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             let n = matched.len();
-            let blocks = geometry::assign_pattern(matched, &pattern, shape_seed(min, 0x5245_504c));
+            let blocks = apply_pattern(uuid, matched, &pat, min, shape_seed(min, 0x5245_504c))?;
             submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
             reply(Some(uuid), &format!("Replacing {n} non-air block(s)..."));
             Ok(())
         }
-        [mask_str, pat_str] if mask_str.starts_with('!') => {
-            let mask = pattern::parse_guest_mask(mask_str)?;
-            let pattern = pattern::parse(pat_str)?;
-            let (world, min, _, positions, states) = read_selection_states(uuid)?;
-            let matched = region::filter_positions_by_mask(positions, &states, &mask);
-            if matched.is_empty() {
-                reply(Some(uuid), "No blocks matched the mask.");
-                return Ok(());
-            }
-            let n = matched.len();
-            let blocks = geometry::assign_pattern(matched, &pattern, shape_seed(min, 0x5245_504c));
-            submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-            reply(Some(uuid), &format!("Replacing {n} block(s)..."));
-            Ok(())
-        }
         [mask_str, pat_str] => {
-            let mask = pattern::parse_mask(mask_str)?;
-            let pattern = pattern::parse(pat_str)?;
-            let (world, min, max) = selection(uuid)?;
-            submit(uuid, &world, RegionOp::Replace(ReplaceOp { min: min.wit(), max: max.wit(), mask, pattern }))?;
-            reply(Some(uuid), "Replacing blocks...");
-            Ok(())
+            let pat = pattern::parse_pattern(pat_str)?;
+            if mask_str.starts_with('!') || matches!(pat, pattern::Pattern::Clipboard) {
+                let mask = pattern::parse_guest_mask(mask_str)?;
+                let (world, min, _, positions, states) = read_selection_states(uuid)?;
+                let matched = region::filter_positions_by_mask(positions, &states, &mask);
+                if matched.is_empty() {
+                    reply(Some(uuid), "No blocks matched the mask.");
+                    return Ok(());
+                }
+                let n = matched.len();
+                let blocks = apply_pattern(uuid, matched, &pat, min, shape_seed(min, 0x5245_504c))?;
+                submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+                reply(Some(uuid), &format!("Replacing {n} block(s)..."));
+                Ok(())
+            } else {
+                let mask = pattern::parse_mask(mask_str)?;
+                let pattern::Pattern::Weighted(pattern) = pat else { unreachable!() };
+                let (world, min, max) = selection(uuid)?;
+                submit(uuid, &world, RegionOp::Replace(ReplaceOp { min: min.wit(), max: max.wit(), mask, pattern }))?;
+                reply(Some(uuid), "Replacing blocks...");
+                Ok(())
+            }
         }
         _ => Err("Usage: //replace [mask] <pattern>".into()),
     }
@@ -545,12 +583,12 @@ fn shape_seed(origin: Pos, salt: u64) -> u64 {
 
 fn cmd_walls(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_WALLS)?;
-    let pattern = pattern::parse(args.first().ok_or("Usage: //walls <pattern>")?)?;
+    let pat = pattern::parse_pattern(args.first().ok_or("Usage: //walls <pattern>")?)?;
     let (world, min, max) = raw_selection(uuid)?;
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::walls(min, max, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(min, 0x5741_4c4c));
+    let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x5741_4c4c))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Setting {n} wall block(s)..."));
     Ok(())
@@ -558,12 +596,12 @@ fn cmd_walls(uuid: &str, args: &[String]) -> Result<(), String> {
 
 fn cmd_faces(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_FACES)?;
-    let pattern = pattern::parse(args.first().ok_or("Usage: //faces <pattern>")?)?;
+    let pat = pattern::parse_pattern(args.first().ok_or("Usage: //faces <pattern>")?)?;
     let (world, min, max) = raw_selection(uuid)?;
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::faces(min, max, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(min, 0x4641_4345));
+    let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x4641_4345))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Setting {n} face block(s)..."));
     Ok(())
@@ -571,11 +609,11 @@ fn cmd_faces(uuid: &str, args: &[String]) -> Result<(), String> {
 
 fn cmd_center(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_CENTER)?;
-    let pattern = pattern::parse(args.first().ok_or("Usage: //center <pattern>")?)?;
+    let pat = pattern::parse_pattern(args.first().ok_or("Usage: //center <pattern>")?)?;
     let (world, min, max) = raw_selection(uuid)?;
     let positions = geometry::center(min, max);
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(min, 0x4345_4e54));
+    let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x4345_4e54))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Setting {n} center block(s)..."));
     Ok(())
@@ -587,13 +625,13 @@ fn cmd_sphere(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
         return Err(usage.into());
     };
-    let pattern = pattern::parse(pat_str)?;
+    let pat = pattern::parse_pattern(pat_str)?;
     let (rx, ry, rz) = geometry::parse_sphere_radii(rad_str)?;
     let (center, world) = here(uuid)?;
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::sphere(center, rx, ry, rz, hollow, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x5350_4852));
+    let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x5350_4852))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Generating sphere ({n} block(s))..."));
     Ok(())
@@ -606,7 +644,7 @@ fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
         return Err(usage.into());
     };
-    let pattern = pattern::parse(pat_str)?;
+    let pat = pattern::parse_pattern(pat_str)?;
     let (rx, rz) = geometry::parse_cyl_radii(rad_str)?;
     let height: i32 = match args.get(2) {
         Some(h) => h.parse().map_err(|_| format!("Invalid height '{h}'."))?,
@@ -616,7 +654,7 @@ fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::cylinder(center, rx, rz, height, hollow, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x4359_4c49));
+    let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x4359_4c49))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Generating cylinder ({n} block(s))..."));
     Ok(())
@@ -629,13 +667,13 @@ fn cmd_pyramid(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> 
     let (Some(pat_str), Some(size_str)) = (args.first(), args.get(1)) else {
         return Err(usage.into());
     };
-    let pattern = pattern::parse(pat_str)?;
+    let pat = pattern::parse_pattern(pat_str)?;
     let size: i32 = size_str.parse().map_err(|_| format!("Invalid pyramid size '{size_str}'."))?;
     let (center, world) = here(uuid)?;
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::pyramid(center, size, hollow, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(center, 0x5059_5241));
+    let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x5059_5241))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Generating pyramid ({n} block(s))..."));
     Ok(())
@@ -928,7 +966,7 @@ fn cmd_line(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_LINE)?;
     let usage = "Usage: //line <pattern> [thickness]";
     let pat_str = args.first().ok_or(usage)?;
-    let pattern = pattern::parse(pat_str)?;
+    let pat = pattern::parse_pattern(pat_str)?;
     let thickness: i32 = match args.get(1) {
         Some(t) => t.parse().map_err(|_| format!("Invalid line thickness '{t}'."))?,
         None => 0,
@@ -937,7 +975,7 @@ fn cmd_line(uuid: &str, args: &[String]) -> Result<(), String> {
     let cap = geometry::effective_cap(config().max_blocks);
     let positions = geometry::line(pos1, pos2, thickness, cap)?;
     let n = positions.len();
-    let blocks = geometry::assign_pattern(positions, &pattern, shape_seed(pos1, 0x4c49_4e45));
+    let blocks = apply_pattern(uuid, positions, &pat, pos1, shape_seed(pos1, 0x4c49_4e45))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
     reply(Some(uuid), &format!("Drawing line ({n} block(s))..."));
     Ok(())
@@ -965,6 +1003,25 @@ fn cmd_green(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
     reply(Some(uuid), &format!("Greening {n} dirt block(s)..."));
+    Ok(())
+}
+
+fn cmd_flora(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_FLORA)?;
+    let radius = match args.first() {
+        Some(r) => util::parse_radius(r)?,
+        None => 10,
+    };
+    let (center, _) = here(uuid)?;
+    let (world, _, columns, y_lo, y_hi, states) = scan_around_player(uuid, radius)?;
+    let changes = util::build_flora(&columns, y_lo, y_hi, &states, shape_seed(center, 0x464c_4f52));
+    if changes.is_empty() {
+        reply(Some(uuid), "No suitable grass or sand surfaces found for flora.");
+        return Ok(());
+    }
+    let n = changes.len();
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Placing {n} flora block(s)..."));
     Ok(())
 }
 
@@ -1004,6 +1061,29 @@ fn cmd_removenear(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
     reply(Some(uuid), &format!("Removing {n} matching block(s)..."));
+    Ok(())
+}
+
+fn cmd_replacenear(uuid: &str, args: &[String]) -> Result<(), String> {
+    require(uuid, NODE_REPLACENEAR)?;
+    let usage = "Usage: //replacenear <radius> <mask> <pattern>";
+    let (Some(rad_str), Some(mask_str), Some(pat_str)) = (args.first(), args.get(1), args.get(2)) else {
+        return Err(usage.into());
+    };
+    let radius = util::parse_radius(rad_str)?;
+    let mask = pattern::parse_guest_mask(mask_str)?;
+    let pat = pattern::parse_pattern(pat_str)?;
+    let (center, _) = here(uuid)?;
+    let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
+    let matched = region::filter_positions_by_mask(positions, &states, &mask);
+    if matched.is_empty() {
+        reply(Some(uuid), "No matching blocks found nearby.");
+        return Ok(());
+    }
+    let n = matched.len();
+    let changes = apply_pattern(uuid, matched, &pat, center, shape_seed(center, 0x524e_4541))?;
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Replacing {n} matching block(s) nearby..."));
     Ok(())
 }
 
@@ -1173,6 +1253,32 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         brush::BrushCommand::Mask(mask) => set_brush_mask(uuid, mask),
+        brush::BrushCommand::Size(radius) => {
+            require(uuid, NODE_BRUSH_SIZE)?;
+            let item = held_brush_item(uuid)?;
+            let res = with_state(|s| match s.brushes.get_mut(uuid).and_then(|m| m.get_mut(&item)) {
+                Some(b) => {
+                    b.set_size(radius)?;
+                    Ok(b.describe())
+                }
+                None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
+            })?;
+            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            Ok(())
+        }
+        brush::BrushCommand::Material(pat, text) => {
+            require(uuid, NODE_BRUSH_MATERIAL)?;
+            let item = held_brush_item(uuid)?;
+            let res = with_state(|s| match s.brushes.get_mut(uuid).and_then(|m| m.get_mut(&item)) {
+                Some(b) => {
+                    b.set_material(pat, text)?;
+                    Ok(b.describe())
+                }
+                None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
+            })?;
+            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            Ok(())
+        }
     }
 }
 
@@ -1335,6 +1441,48 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     let cap = geometry::effective_cap(cfg_max);
     let seed = shape_seed(center, 0x4252_5553);
     e.cancelled = true;
+    if let brush::BrushShape::Clipboard { skip_air, use_origin } = b.shape {
+        let Some(clip) = region_jobs::get_clipboard(&uuid) else {
+            reply(Some(&uuid), NOTHING_COPIED);
+            return;
+        };
+        if let Some(mask) = &b.mask {
+            let read_cap = region::effective_read_cap(cfg_max);
+            match brush::clipboard_blocks(center, &clip, use_origin, skip_air, cap.min(read_cap)) {
+                Ok(candidates) => {
+                    let wit_positions: Vec<_> = candidates.iter().map(|(p, _)| p.wit()).collect();
+                    let states = world::get_blocks(&world, &wit_positions);
+                    if let Err(err) = region::validate_read_states(&states, candidates.len()) {
+                        reply(Some(&uuid), &err);
+                        return;
+                    }
+                    let blocks: Vec<_> = candidates
+                        .into_iter()
+                        .zip(states.iter())
+                        .filter(|(_, existing)| region::matches_guest_mask(existing, mask))
+                        .map(|((pos, state), _)| (pos.wit(), state))
+                        .collect();
+                    if blocks.is_empty() {
+                        reply(Some(&uuid), "No blocks matched the brush mask.");
+                    } else if let Err(err) = submit(&uuid, &world, RegionOp::SetBlocks(blocks)) {
+                        reply(Some(&uuid), &err);
+                    }
+                }
+                Err(err) => reply(Some(&uuid), &err),
+            }
+        } else {
+            let at = brush::clipboard_paste_at(center, &clip, use_origin);
+            if let Err(err) = submit(&uuid, &world, RegionOp::Paste(PasteOp { at: at.wit(), skip_air })) {
+                reply(Some(&uuid), &err);
+            }
+        }
+        return;
+    }
+    let clip_for_pattern = if matches!(b.pattern, Some(pattern::Pattern::Clipboard)) {
+        region_jobs::get_clipboard(&uuid)
+    } else {
+        None
+    };
     let blocks = match b.shape {
         brush::BrushShape::Smooth { radius, iterations } => {
             let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
@@ -1363,7 +1511,7 @@ fn brush_click(e: &mut PlayerInteractEvent) {
             }
         }
         _ => match &b.mask {
-            None => b.generate(center, cap, seed),
+            None => b.generate(center, cap, seed, clip_for_pattern.as_ref()),
             Some(mask) => {
                 let read_cap = region::effective_read_cap(cfg_max);
                 b.positions(center, cap.min(read_cap)).and_then(|positions| {
@@ -1371,7 +1519,7 @@ fn brush_click(e: &mut PlayerInteractEvent) {
                     let states = world::get_blocks(&world, &wit_positions);
                     region::validate_read_states(&states, positions.len())?;
                     let filtered = region::filter_positions_by_mask(positions, &states, mask);
-                    Ok(geometry::assign_pattern(filtered, &b.pattern, seed))
+                    b.apply_pattern(filtered, center, seed, clip_for_pattern.as_ref())
                 })
             }
         },
@@ -1490,8 +1638,10 @@ impl Guest for Builder {
                 "/thaw" => cmd_thaw(&uuid, &args),
                 "/snow" => cmd_snow(&uuid, &args),
                 "/green" => cmd_green(&uuid, &args),
+                "/flora" => cmd_flora(&uuid, &args),
                 "/extinguish" | "/ex" => cmd_extinguish(&uuid, &args),
                 "/removenear" => cmd_removenear(&uuid, &args),
+                "/replacenear" => cmd_replacenear(&uuid, &args),
                 "/removeabove" => cmd_remove_vertical(&uuid, &args, true),
                 "/removebelow" => cmd_remove_vertical(&uuid, &args, false),
                 "/copy" => cmd_copy(&uuid, false),
@@ -1564,15 +1714,26 @@ impl Guest for Builder {
             ("/drain", 1 | 2) if require(&uuid, NODE_DRAIN).is_ok() => filter_prefix(&["-w"], prefix),
             ("/green", 1 | 2) if require(&uuid, NODE_GREEN).is_ok() => filter_prefix(&["-f"], prefix),
             ("/brush" | "/br", 1) if require_any(&uuid, NODES_BRUSH).is_ok() => {
-                filter_prefix(&["sphere", "cyl", "smooth", "mask", "none", "info"], prefix)
+                filter_prefix(
+                    &["sphere", "cyl", "smooth", "clipboard", "size", "material", "mask", "none", "info"],
+                    prefix,
+                )
             }
-            ("/brush" | "/br", 2) if require_any(&uuid, NODES_BRUSH).is_ok() => {
-                if matches!(args[0].as_str(), "sphere" | "s" | "cyl" | "cylinder" | "c") {
-                    filter_prefix(&["-h"], prefix)
-                } else {
-                    Vec::new()
-                }
-            }
+            ("/brush" | "/br", 2) if require_any(&uuid, NODES_BRUSH).is_ok() => match args[0].as_str() {
+                "sphere" | "s" | "cyl" | "cylinder" | "c" => filter_prefix(&["-h", "#clipboard"], prefix),
+                "clipboard" | "copy" => filter_prefix(&["-a", "-o"], prefix),
+                "material" | "mat" => filter_prefix(&["#clipboard"], prefix),
+                _ => Vec::new(),
+            },
+            ("/brush" | "/br", 3) if require_any(&uuid, NODES_BRUSH).is_ok() => match args[0].as_str() {
+                "clipboard" | "copy" => filter_prefix(&["-a", "-o"], prefix),
+                _ => Vec::new(),
+            },
+            (
+                "/set" | "/walls" | "/faces" | "/outline" | "/center" | "/line" | "/sphere" | "/hsphere" | "/cyl"
+                | "/hcyl" | "/pyramid" | "/hpyramid",
+                1,
+            ) if prefix.starts_with('#') => filter_prefix(&["#clipboard"], prefix),
             ("/expand", 1) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(&["vert"], prefix),
             ("/expand", 2 | 3) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(DIRECTIONS, prefix),
             ("/contract", 2 | 3) if require(&uuid, NODE_CONTRACT).is_ok() => filter_prefix(DIRECTIONS, prefix),

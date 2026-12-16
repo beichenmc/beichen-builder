@@ -2,6 +2,8 @@
 //! `//thaw`, `//snow`) built over bounded `world.get-blocks` reads and paced
 //! `RegionOp::SetBlocks` writes.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::pattern::GuestMask;
 use crate::region;
@@ -273,6 +275,85 @@ pub fn build_removenear(
     out
 }
 
+/// Deterministic coordinate hash in `[0, 1000)` for `//flora` scattering.
+fn flora_roll(x: i32, y: i32, z: i32, seed: u64) -> u64 {
+    let mut v = seed
+        ^ (i64::from(x) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (i64::from(y) as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (i64::from(z) as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (v ^ (v >> 31)) % 1000
+}
+
+/// `//flora <radius>`: scatter grass/flowers on exposed `minecraft:grass_block`
+/// and cacti/dead bushes on exposed `minecraft:sand` / `minecraft:red_sand`.
+pub fn build_flora(
+    columns: &[(i32, i32)],
+    y_lo: i32,
+    y_hi: i32,
+    states: &[String],
+    seed: u64,
+) -> Vec<(BlockPos, String)> {
+    let h = (i64::from(y_hi) - i64::from(y_lo) + 1) as usize;
+    if h < 2 {
+        return Vec::new();
+    }
+    let col_map: HashMap<(i32, i32), usize> =
+        columns.iter().enumerate().map(|(idx, &xz)| (xz, idx)).collect();
+    let mut placed_cacti: HashSet<(i32, i32, i32)> = HashSet::new();
+    let mut out = Vec::new();
+
+    for (col_idx, &(x, z)) in columns.iter().enumerate() {
+        let slice = &states[col_idx * h..(col_idx + 1) * h];
+        // Find highest non-air block in the column.
+        let Some(top_ly) = (0..h).rev().find(|&ly| !region::is_air(&slice[ly])) else {
+            continue;
+        };
+        if top_ly + 1 >= h {
+            continue;
+        }
+        let surface = &slice[top_ly];
+        let place_y = y_lo + (top_ly + 1) as i32;
+        let roll = flora_roll(x, place_y, z, seed);
+
+        if is_block(surface, "minecraft:grass_block") {
+            if roll < 350 {
+                let plant = if roll < 252 {
+                    "minecraft:short_grass"
+                } else if roll < 301 {
+                    "minecraft:dandelion"
+                } else {
+                    "minecraft:poppy"
+                };
+                out.push((Pos { x, y: place_y, z }.wit(), plant.into()));
+            }
+        } else if is_block(surface, "minecraft:sand") || is_block(surface, "minecraft:red_sand") {
+            if roll < 150 {
+                let want_cactus = roll >= 98;
+                let can_cactus = want_cactus
+                    && [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)].into_iter().all(|(nx, nz)| {
+                        if placed_cacti.contains(&(nx, place_y, nz)) {
+                            return false;
+                        }
+                        match col_map.get(&(nx, nz)) {
+                            Some(&n_idx) => region::is_air(&states[n_idx * h + top_ly + 1]),
+                            None => true,
+                        }
+                    });
+                let plant = if can_cactus {
+                    placed_cacti.insert((x, place_y, z));
+                    "minecraft:cactus"
+                } else {
+                    "minecraft:dead_bush"
+                };
+                out.push((Pos { x, y: place_y, z }.wit(), plant.into()));
+            }
+        }
+    }
+    out
+}
+
 /// Compute the fill box `(min, max)` for `//removeabove [size] [height]` and
 /// `//removebelow [size] [height]`. `size` is the horizontal radius + 1
 /// (`1` = 1x1 column, `2` = 3x3).
@@ -495,5 +576,44 @@ mod tests {
         assert!(vertical_remove_box(c, 0, None, true, -64, 320, 1000).is_err());
         assert!(vertical_remove_box(c, 2, Some(0), true, -64, 320, 1000).is_err());
         assert!(vertical_remove_box(c, 2, Some(5), true, -64, 320, 44).is_err());
+    }
+
+    #[test]
+    fn flora_scatters_on_grass_and_sand_without_adjacent_cacti() {
+        let mut cols = Vec::new();
+        let mut states = Vec::new();
+        // 10x10 grass_block platform at y=0, air at y=1.
+        for z in 0..10 {
+            for x in 0..10 {
+                cols.push((x, z));
+                states.push("minecraft:grass_block".into());
+                states.push("minecraft:air".into());
+            }
+        }
+        let grass_flora = build_flora(&cols, 0, 1, &states, 42);
+        assert!(!grass_flora.is_empty() && grass_flora.len() < 100);
+        assert!(grass_flora.iter().all(|(p, s)| {
+            p.y == 1
+                && matches!(
+                    s.as_str(),
+                    "minecraft:short_grass" | "minecraft:dandelion" | "minecraft:poppy"
+                )
+        }));
+
+        // 10x10 sand platform at y=0, air at y=1.
+        let sand_states: Vec<String> = (0..100)
+            .flat_map(|_| ["minecraft:sand".to_string(), "minecraft:air".to_string()])
+            .collect();
+        let desert_flora = build_flora(&cols, 0, 1, &sand_states, 99);
+        assert!(!desert_flora.is_empty());
+        let cacti: HashSet<(i32, i32)> = desert_flora
+            .iter()
+            .filter(|(_, s)| s == "minecraft:cactus")
+            .map(|(p, _)| (p.x, p.z))
+            .collect();
+        for &(x, z) in &cacti {
+            assert!(!cacti.contains(&(x + 1, z)), "adjacent cacti must not be placed");
+            assert!(!cacti.contains(&(x, z + 1)), "adjacent cacti must not be placed");
+        }
     }
 }

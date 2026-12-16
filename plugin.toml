@@ -2,7 +2,7 @@
 # The roots carry the double-slash convention: `//set stone` is the root `/set`, and `/rotate` stays vanilla's.
 # Config: plugins/builder/config.yml (`wand_item`, `max_blocks`).
 # Schematics: plugins/builder/schematics/<name>.schem.
-commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow", "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/extinguish", "/ex", "/removenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem"]
+commands = ["/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset", "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow", "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr", "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/flora", "/extinguish", "/ex", "/removenear", "/replacenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip", "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem"]
 
 # Match the guest's op >= 2 fallback when no permission is set.
 command-permission-op = 2
@@ -49,9 +49,11 @@ command-permission-op = 2
 "/thaw" = "worldedit.thaw"
 "/snow" = "worldedit.snow"
 "/green" = "worldedit.green"
+"/flora" = "worldedit.flora"
 "/extinguish" = "worldedit.extinguish"
 "/ex" = "worldedit.extinguish"
 "/removenear" = "worldedit.removenear"
+"/replacenear" = "worldedit.replacenear"
 "/removeabove" = "worldedit.removeabove"
 "/removebelow" = "worldedit.removebelow"
 "/copy" = "worldedit.clipboard.copy"
@@ -59,8 +61,8 @@ command-permission-op = 2
 "/paste" = "worldedit.clipboard.paste"
 "/rotate" = "worldedit.clipboard.rotate"
 "/flip" = "worldedit.clipboard.flip"
-"/brush" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.smooth", "worldedit.brush.options.mask"]
-"/br" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.smooth", "worldedit.brush.options.mask"]
+"/brush" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.smooth", "worldedit.brush.clipboard", "worldedit.brush.options.mask", "worldedit.brush.options.size", "worldedit.brush.options.material"]
+"/br" = ["worldedit.brush.sphere", "worldedit.brush.cylinder", "worldedit.brush.smooth", "worldedit.brush.clipboard", "worldedit.brush.options.mask", "worldedit.brush.options.size", "worldedit.brush.options.material"]
 "/mask" = "worldedit.brush.options.mask"
 "/undo" = ["worldedit.history.undo", "worldedit.history.undo.self"]
 "/redo" = ["worldedit.history.redo", "worldedit.history.redo.self"]

@@ -67,6 +67,22 @@ pub fn parse_mask(text: &str) -> Result<Vec<String>, String> {
     Ok(entries)
 }
 
+/// Parsed pattern: either a weighted list of block states or `#clipboard`
+/// (tiling the player's current clipboard across target coordinates).
+#[derive(Clone, Debug)]
+pub enum Pattern {
+    Weighted(Vec<WeightedState>),
+    Clipboard,
+}
+
+/// Parse a full pattern (`stone`, `60%stone,40%andesite`, or `#clipboard`).
+pub fn parse_pattern(text: &str) -> Result<Pattern, String> {
+    if text.eq_ignore_ascii_case("#clipboard") {
+        return Ok(Pattern::Clipboard);
+    }
+    Ok(Pattern::Weighted(parse(text)?))
+}
+
 /// Guest-evaluated mask supporting an optional leading `!` negation
 /// (e.g. `stone,dirt` or `!air`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,5 +182,19 @@ mod tests {
         assert_eq!(neg.entries, vec!["air", "cave_air"]);
 
         assert!(parse_guest_mask("!").is_err());
+    }
+
+    #[test]
+    fn parse_pattern_supports_clipboard_and_weighted() {
+        assert!(matches!(parse_pattern("#clipboard").unwrap(), Pattern::Clipboard));
+        assert!(matches!(parse_pattern("#CLIPBOARD").unwrap(), Pattern::Clipboard));
+        match parse_pattern("70%stone,30%dirt").unwrap() {
+            Pattern::Weighted(ws) => {
+                assert_eq!(ws.len(), 2);
+                assert_eq!(ws[0].state, "stone");
+            }
+            Pattern::Clipboard => panic!("expected weighted pattern"),
+        }
+        assert!(parse_pattern("").is_err());
     }
 }

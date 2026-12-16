@@ -5,10 +5,10 @@
 //! air or a block with a bound item paints the brush shape at the targeted block
 //! via a paced `RegionOp::SetBlocks` job.
 
-use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
+use crate::bindings::beichenmc::plugin::region_jobs::ClipboardVolume;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::geometry;
-use crate::pattern;
+use crate::pattern::{self, Pattern};
 use crate::region;
 use crate::selection::Pos;
 
@@ -29,12 +29,13 @@ pub enum BrushShape {
     Sphere { radius: f64, hollow: bool },
     Cylinder { radius: f64, height: i32, hollow: bool },
     Smooth { radius: i32, iterations: u32 },
+    Clipboard { skip_air: bool, use_origin: bool },
 }
 
 #[derive(Clone, Debug)]
 pub struct Brush {
     pub shape: BrushShape,
-    pub pattern: Vec<WeightedState>,
+    pub pattern: Option<Pattern>,
     pub pattern_text: String,
     pub mask: Option<pattern::GuestMask>,
     pub mask_text: Option<String>,
@@ -46,6 +47,7 @@ impl Brush {
             BrushShape::Sphere { .. } => "worldedit.brush.sphere",
             BrushShape::Cylinder { .. } => "worldedit.brush.cylinder",
             BrushShape::Smooth { .. } => "worldedit.brush.smooth",
+            BrushShape::Clipboard { .. } => "worldedit.brush.clipboard",
         }
     }
 
@@ -66,6 +68,64 @@ impl Brush {
             BrushShape::Smooth { radius, iterations } => {
                 format!("smooth brush (radius={radius}, iterations={iterations}{mask_suffix})")
             }
+            BrushShape::Clipboard { skip_air, use_origin } => {
+                let mut flags = Vec::new();
+                if skip_air {
+                    flags.push("-a");
+                }
+                if use_origin {
+                    flags.push("-o");
+                }
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", flags.join(" "))
+                };
+                format!("clipboard brush{flag_str}{mask_suffix}")
+            }
+        }
+    }
+
+    /// Update the radius of a bound brush (`//brush size <radius>`).
+    pub fn set_size(&mut self, radius: f64) -> Result<(), String> {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(format!("Brush radius must be non-negative: {radius}."));
+        }
+        match &mut self.shape {
+            BrushShape::Sphere { radius: r, .. } | BrushShape::Cylinder { radius: r, .. } => {
+                if radius > MAX_BRUSH_RADIUS {
+                    return Err(format!("Brush radius {radius} exceeds the maximum ({MAX_BRUSH_RADIUS})."));
+                }
+                *r = radius;
+                Ok(())
+            }
+            BrushShape::Smooth { radius: r, .. } => {
+                let rounded = radius.round() as i32;
+                if rounded <= 0 || rounded > MAX_SMOOTH_BRUSH_RADIUS {
+                    return Err(format!(
+                        "Smooth brush radius must be between 1 and {MAX_SMOOTH_BRUSH_RADIUS}."
+                    ));
+                }
+                *r = rounded;
+                Ok(())
+            }
+            BrushShape::Clipboard { .. } => {
+                Err("Clipboard brush does not have a configurable size.".into())
+            }
+        }
+    }
+
+    /// Update the pattern of a bound brush (`//brush material <pattern>`).
+    pub fn set_material(&mut self, pat: Pattern, text: String) -> Result<(), String> {
+        match self.shape {
+            BrushShape::Sphere { .. } | BrushShape::Cylinder { .. } => {
+                self.pattern = Some(pat);
+                self.pattern_text = text;
+                Ok(())
+            }
+            BrushShape::Smooth { .. } | BrushShape::Clipboard { .. } => {
+                Err("This brush type does not use a material pattern.".into())
+            }
         }
     }
 
@@ -78,15 +138,123 @@ impl Brush {
             BrushShape::Cylinder { radius, height, hollow } => {
                 geometry::cylinder(center, radius, radius, height, hollow, cap)
             }
-            BrushShape::Smooth { .. } => Ok(Vec::new()),
+            BrushShape::Smooth { .. } | BrushShape::Clipboard { .. } => Ok(Vec::new()),
         }
     }
 
     /// Generate the `(BlockPos, BlockState)` list for painting this brush at `center`.
-    pub fn generate(&self, center: Pos, cap: u64, seed: u64) -> Result<Vec<(BlockPos, String)>, String> {
+    pub fn generate(
+        &self,
+        center: Pos,
+        cap: u64,
+        seed: u64,
+        clipboard: Option<&ClipboardVolume>,
+    ) -> Result<Vec<(BlockPos, String)>, String> {
         let positions = self.positions(center, cap)?;
-        Ok(geometry::assign_pattern(positions, &self.pattern, seed))
+        self.apply_pattern(positions, center, seed, clipboard)
     }
+
+    /// Assign this brush's pattern across `positions` (used after optional mask filtering).
+    pub fn apply_pattern(
+        &self,
+        positions: Vec<Pos>,
+        origin: Pos,
+        seed: u64,
+        clipboard: Option<&ClipboardVolume>,
+    ) -> Result<Vec<(BlockPos, String)>, String> {
+        match self.pattern.as_ref() {
+            Some(Pattern::Weighted(ws)) => Ok(geometry::assign_pattern(positions, ws, seed)),
+            Some(Pattern::Clipboard) => {
+                let clip = clipboard.ok_or("Nothing copied yet (use //copy).")?;
+                geometry::assign_clipboard(positions, clip, origin)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Compute the `PasteOp::at` coordinate for a clipboard brush click at `center`.
+///
+/// With `use_origin`, pastes at `center` so the clipboard's own offset applies.
+/// Otherwise centers the clipboard bounding box around `center` so `at + offset`
+/// lands at `center - (width/2, height/2, length/2)`.
+pub fn clipboard_paste_at(center: Pos, clip: &ClipboardVolume, use_origin: bool) -> Pos {
+    if use_origin {
+        center
+    } else {
+        let base_x = center.x.saturating_sub(clip.width / 2);
+        let base_y = center.y.saturating_sub(clip.height / 2);
+        let base_z = center.z.saturating_sub(clip.length / 2);
+        Pos {
+            x: base_x.saturating_sub(clip.offset.x),
+            y: base_y.saturating_sub(clip.offset.y),
+            z: base_z.saturating_sub(clip.offset.z),
+        }
+    }
+}
+
+/// Expand a clipboard brush stamp into `(Pos, BlockState)` pairs (used when a
+/// brush mask is active so each destination cell can be checked against the mask).
+pub fn clipboard_blocks(
+    center: Pos,
+    clip: &ClipboardVolume,
+    use_origin: bool,
+    skip_air: bool,
+    cap: u64,
+) -> Result<Vec<(Pos, String)>, String> {
+    if clip.width <= 0 || clip.height <= 0 || clip.length <= 0 {
+        return Err("Clipboard is empty.".into());
+    }
+    let w = clip.width as usize;
+    let h = clip.height as usize;
+    let l = clip.length as usize;
+    let total = (w as u64)
+        .checked_mul(h as u64)
+        .and_then(|v| v.checked_mul(l as u64))
+        .unwrap_or(u64::MAX);
+    if total > cap {
+        return Err(format!("Clipboard too large for masked brush: {total} blocks (max {cap})."));
+    }
+    if clip.cells.len() != total as usize {
+        return Err("Clipboard cell buffer does not match its dimensions.".into());
+    }
+    let base = if use_origin {
+        Pos {
+            x: center.x.saturating_add(clip.offset.x),
+            y: center.y.saturating_add(clip.offset.y),
+            z: center.z.saturating_add(clip.offset.z),
+        }
+    } else {
+        Pos {
+            x: center.x.saturating_sub(clip.width / 2),
+            y: center.y.saturating_sub(clip.height / 2),
+            z: center.z.saturating_sub(clip.length / 2),
+        }
+    };
+    let mut out = Vec::with_capacity(total as usize);
+    for cy in 0..h {
+        for cz in 0..l {
+            for cx in 0..w {
+                let pal_idx = usize::from(clip.cells[cx + cz * w + cy * w * l]);
+                let state = clip
+                    .palette
+                    .get(pal_idx)
+                    .ok_or("Clipboard cell references out-of-range palette entry.")?;
+                if skip_air && region::is_air(state) {
+                    continue;
+                }
+                out.push((
+                    Pos {
+                        x: base.x.saturating_add(cx as i32),
+                        y: base.y.saturating_add(cy as i32),
+                        z: base.z.saturating_add(cz as i32),
+                    },
+                    state.clone(),
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub enum BrushCommand {
@@ -94,6 +262,8 @@ pub enum BrushCommand {
     Unbind,
     Info,
     Mask(Option<(pattern::GuestMask, String)>),
+    Size(f64),
+    Material(Pattern, String),
 }
 
 fn parse_radius(s: &str) -> Result<f64, String> {
@@ -107,9 +277,9 @@ fn parse_radius(s: &str) -> Result<f64, String> {
     Ok(r)
 }
 
-/// Parse `//brush <sphere|cyl|smooth|mask|none|info> ...` arguments.
+/// Parse `//brush <sphere|cyl|smooth|clipboard|size|material|mask|none|info> ...` arguments.
 pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
-    let usage = "Usage: //brush <sphere|cyl|smooth|mask|none|info> ...";
+    let usage = "Usage: //brush <sphere|cyl|smooth|clipboard|size|material|mask|none|info> ...";
     let sub = args.first().map(|s| s.to_ascii_lowercase());
     match sub.as_deref() {
         Some("none" | "unbind" | "clear") => Ok(BrushCommand::Unbind),
@@ -118,6 +288,33 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
             None => Ok(BrushCommand::Mask(None)),
             Some(m) => Ok(BrushCommand::Mask(Some((pattern::parse_guest_mask(m)?, m.clone())))),
         },
+        Some("size") => {
+            let r_str = args.get(1).ok_or("Usage: //brush size <radius>")?;
+            Ok(BrushCommand::Size(parse_radius(r_str)?))
+        }
+        Some("material" | "mat") => {
+            let pat_str = args.get(1).ok_or("Usage: //brush material <pattern>")?;
+            let pat = pattern::parse_pattern(pat_str)?;
+            Ok(BrushCommand::Material(pat, pat_str.clone()))
+        }
+        Some("clipboard" | "copy") => {
+            let mut skip_air = false;
+            let mut use_origin = false;
+            for flag in &args[1..] {
+                match flag.as_str() {
+                    "-a" => skip_air = true,
+                    "-o" => use_origin = true,
+                    other => return Err(format!("Unknown clipboard brush flag '{other}'. Usage: //brush clipboard [-a] [-o]")),
+                }
+            }
+            Ok(BrushCommand::Bind(Brush {
+                shape: BrushShape::Clipboard { skip_air, use_origin },
+                pattern: None,
+                pattern_text: String::new(),
+                mask: None,
+                mask_text: None,
+            }))
+        }
         Some("smooth" | "sm") => {
             let radius: i32 = match args.get(1) {
                 Some(r) => r.parse().map_err(|_| format!("Invalid smooth brush radius '{r}'."))?,
@@ -140,7 +337,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
             }
             Ok(BrushCommand::Bind(Brush {
                 shape: BrushShape::Smooth { radius, iterations },
-                pattern: Vec::new(),
+                pattern: None,
                 pattern_text: String::new(),
                 mask: None,
                 mask_text: None,
@@ -154,14 +351,14 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 rest = &rest[1..];
             }
             let pat_str = rest.first().ok_or("Usage: //brush sphere [-h] <pattern> [radius]")?;
-            let pat = pattern::parse(pat_str)?;
+            let pat = pattern::parse_pattern(pat_str)?;
             let radius = match rest.get(1) {
                 Some(r) => parse_radius(r)?,
                 None => 2.0,
             };
             Ok(BrushCommand::Bind(Brush {
                 shape: BrushShape::Sphere { radius, hollow },
-                pattern: pat,
+                pattern: Some(pat),
                 pattern_text: pat_str.clone(),
                 mask: None,
                 mask_text: None,
@@ -175,7 +372,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 rest = &rest[1..];
             }
             let pat_str = rest.first().ok_or("Usage: //brush cyl [-h] <pattern> [radius] [height]")?;
-            let pat = pattern::parse(pat_str)?;
+            let pat = pattern::parse_pattern(pat_str)?;
             let radius = match rest.get(1) {
                 Some(r) => parse_radius(r)?,
                 None => 2.0,
@@ -192,7 +389,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
             }
             Ok(BrushCommand::Bind(Brush {
                 shape: BrushShape::Cylinder { radius, height, hollow },
-                pattern: pat,
+                pattern: Some(pat),
                 pattern_text: pat_str.clone(),
                 mask: None,
                 mask_text: None,
@@ -226,7 +423,7 @@ mod tests {
         match cmd {
             BrushCommand::Bind(b) => {
                 assert!(matches!(b.shape, BrushShape::Sphere { radius, hollow: true } if radius == 2.0));
-                assert_eq!(b.pattern.len(), 2);
+                assert!(matches!(b.pattern, Some(Pattern::Weighted(ref ws)) if ws.len() == 2));
             }
             _ => panic!("expected Bind"),
         }
@@ -290,12 +487,62 @@ mod tests {
         let BrushCommand::Bind(mut b) = parse_args(&s(&["sphere", "stone", "2"])).unwrap() else {
             panic!("expected Bind");
         };
-        let blocks = b.generate(Pos { x: 0, y: 64, z: 0 }, 10_000, 123).unwrap();
+        let blocks = b.generate(Pos { x: 0, y: 64, z: 0 }, 10_000, 123, None).unwrap();
         assert!(!blocks.is_empty());
         assert!(blocks.iter().all(|(_, state)| state == "stone"));
 
         b.mask = Some(pattern::parse_guest_mask("!air").unwrap());
         b.mask_text = Some("!air".into());
         assert!(b.describe().contains("mask=!air"));
+    }
+
+    #[test]
+    fn parse_and_modify_clipboard_size_and_material_brushes() {
+        let BrushCommand::Bind(mut b) = parse_args(&s(&["sphere", "stone", "2"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        b.set_size(6.0).unwrap();
+        assert!(matches!(b.shape, BrushShape::Sphere { radius, .. } if radius == 6.0));
+        b.set_material(Pattern::Clipboard, "#clipboard".into()).unwrap();
+        assert_eq!(b.pattern_text, "#clipboard");
+        assert!(matches!(b.pattern, Some(Pattern::Clipboard)));
+        assert!(b.set_size(99.0).is_err());
+
+        let BrushCommand::Bind(mut clip_b) = parse_args(&s(&["clipboard", "-a", "-o"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        assert!(matches!(clip_b.shape, BrushShape::Clipboard { skip_air: true, use_origin: true }));
+        assert_eq!(clip_b.permission_node(), "worldedit.brush.clipboard");
+        assert!(clip_b.describe().contains("clipboard brush -a -o"));
+        assert!(clip_b.set_size(3.0).is_err());
+        assert!(clip_b.set_material(Pattern::Clipboard, "#clipboard".into()).is_err());
+
+        assert!(matches!(parse_args(&s(&["size", "5"])).unwrap(), BrushCommand::Size(r) if r == 5.0));
+        assert!(matches!(parse_args(&s(&["mat", "#clipboard"])).unwrap(), BrushCommand::Material(Pattern::Clipboard, _)));
+        assert!(parse_args(&s(&["clipboard", "-x"])).is_err());
+    }
+
+    #[test]
+    fn clipboard_brush_paste_offset_and_skip_air() {
+        let clip = ClipboardVolume {
+            width: 2,
+            height: 2,
+            length: 2,
+            offset: BlockPos { x: 1, y: -1, z: 2 },
+            palette: vec!["minecraft:air".into(), "minecraft:stone".into()],
+            cells: vec![0, 1, 0, 0, 1, 0, 0, 0],
+            block_entities: Vec::new(),
+        };
+        let center = Pos { x: 10, y: 64, z: 20 };
+        assert_eq!(clipboard_paste_at(center, &clip, true), center);
+        // Centered: base = (9, 63, 19), so at = base - offset = (8, 64, 17).
+        assert_eq!(clipboard_paste_at(center, &clip, false), Pos { x: 8, y: 64, z: 17 });
+
+        let solid_only = clipboard_blocks(center, &clip, false, true, 100).unwrap();
+        assert_eq!(solid_only.len(), 2);
+        assert!(solid_only.iter().all(|(_, s)| s == "minecraft:stone"));
+
+        let all_cells = clipboard_blocks(center, &clip, false, false, 100).unwrap();
+        assert_eq!(all_cells.len(), 8);
     }
 }

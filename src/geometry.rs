@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
+use crate::bindings::beichenmc::plugin::region_jobs::{ClipboardVolume, WeightedState};
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::selection::Pos;
 
@@ -75,6 +75,42 @@ pub fn assign_pattern(
         out.push((pos.wit(), chosen.clone()));
     }
     out
+}
+
+/// Tile `clip` across `positions` relative to `origin` using Euclidean modulo
+/// so negative coordinates wrap seamlessly.
+pub fn assign_clipboard(
+    positions: Vec<Pos>,
+    clip: &ClipboardVolume,
+    origin: Pos,
+) -> Result<Vec<(BlockPos, String)>, String> {
+    if clip.width <= 0 || clip.height <= 0 || clip.length <= 0 {
+        return Err("Clipboard is empty.".into());
+    }
+    let w = clip.width as usize;
+    let h = clip.height as usize;
+    let l = clip.length as usize;
+    let expected = w.checked_mul(h).and_then(|v| v.checked_mul(l)).ok_or("Clipboard dimensions overflow.")?;
+    if clip.cells.len() != expected {
+        return Err("Clipboard cell buffer does not match its dimensions.".into());
+    }
+    if clip.palette.is_empty() {
+        return Err("Clipboard palette is empty.".into());
+    }
+    let mut out = Vec::with_capacity(positions.len());
+    for pos in positions {
+        let cx = (i64::from(pos.x) - i64::from(origin.x)).rem_euclid(i64::from(clip.width)) as usize;
+        let cy = (i64::from(pos.y) - i64::from(origin.y)).rem_euclid(i64::from(clip.height)) as usize;
+        let cz = (i64::from(pos.z) - i64::from(origin.z)).rem_euclid(i64::from(clip.length)) as usize;
+        let cell_idx = cx + cz * w + cy * w * l;
+        let pal_idx = usize::from(clip.cells[cell_idx]);
+        let state = clip
+            .palette
+            .get(pal_idx)
+            .ok_or("Clipboard cell references out-of-range palette entry.")?;
+        out.push((pos.wit(), state.clone()));
+    }
+    Ok(out)
 }
 
 /// Effective block cap for `SetBlocks` jobs.
@@ -635,5 +671,36 @@ mod tests {
         assert!(line(a, b, MAX_LINE_THICKNESS + 1, 100).is_err());
         assert!(line(a, b, 0, 4).is_err());
         assert!(line(a, b, 1, 10).is_err());
+    }
+
+    #[test]
+    fn assign_clipboard_tiles_with_negative_offsets_and_validates_volume() {
+        // 2x1x2 checkerboard clipboard: (0,0,0)=stone, (1,0,0)=dirt, (0,0,1)=dirt, (1,0,1)=stone
+        let clip = ClipboardVolume {
+            width: 2,
+            height: 1,
+            length: 2,
+            offset: BlockPos { x: 0, y: 0, z: 0 },
+            palette: vec!["minecraft:stone".into(), "minecraft:dirt".into()],
+            cells: vec![0, 1, 1, 0],
+            block_entities: Vec::new(),
+        };
+        let origin = Pos { x: 0, y: 64, z: 0 };
+        let positions = vec![
+            Pos { x: -1, y: 63, z: -1 }, // rem_euclid -> (1, 0, 1) -> stone
+            Pos { x: -1, y: 64, z: 0 },  // rem_euclid -> (1, 0, 0) -> dirt
+            Pos { x: 2, y: 65, z: 2 },   // rem_euclid -> (0, 0, 0) -> stone
+            Pos { x: 2, y: 65, z: 3 },   // rem_euclid -> (0, 0, 1) -> dirt
+        ];
+        let assigned = assign_clipboard(positions, &clip, origin).unwrap();
+        let states: Vec<&str> = assigned.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(
+            states,
+            vec!["minecraft:stone", "minecraft:dirt", "minecraft:stone", "minecraft:dirt"]
+        );
+
+        let mut bad = clip.clone();
+        bad.width = 0;
+        assert!(assign_clipboard(vec![origin], &bad, origin).is_err());
     }
 }

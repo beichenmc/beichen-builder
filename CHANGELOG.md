@@ -2,6 +2,15 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- `#clipboard` tiling pattern support across `//set`, `//replace`, `//walls`, `//faces`/`//outline`, `//center`, `//line`, `//sphere`/`//hsphere`, `//cyl`/`//hcyl`, `//pyramid`/`//hpyramid`, `//replacenear`, and sphere/cylinder brushes using Euclidean modulo wrapping.
+- Clipboard brush `//brush clipboard [-a] [-o]` (`worldedit.brush.clipboard`) stamping the player's clipboard via host `Paste` (preserving block entities) or masked `SetBlocks` when a brush mask is active.
+- Brush modifier subcommands `//brush size <radius>` (`worldedit.brush.options.size`) and `//brush material <pattern>` / `//brush mat <pattern>` (`worldedit.brush.options.material`) to update bound brushes in place.
+- World utility commands `//flora [radius]` (`worldedit.flora`, scattering grass/flowers on exposed grass and dead bushes/spaced cacti on sand) and `//replacenear <radius> <mask> <pattern>` (`worldedit.replacenear`, supporting negated masks and `#clipboard`).
+- Updated `plugin.toml` (58 commands), tab completion, and 5 new native unit tests (53 total).
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
