@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use beichen_testkit::{FakeClient, TestServer};
-use mc_data::block::BlockState;
+use mc_data::block::{Block, BlockState};
 use mc_data::math::BlockPos;
 
 /// The host's `region_jobs.blocks_per_tick` default: a job drains at most this many writes per tick.
@@ -284,12 +284,14 @@ fn roots_carry_the_slash_and_vanilla_rotate_stays_vanilla() {
     assert!(replies(&mut srv, &mut c, "/rotate 90").iter().any(|t| t.contains("Rotated the clipboard by 90°.")));
 }
 
-/// The wand: a left click on a block with the wooden axe is position 1, a right click position 2. Both clicks
-/// are cancelled, so the block the left click hit is left whole.
+/// The wand in Creative mode: a left click on a block with the wooden axe is position 1, a right click
+/// position 2. Both clicks are cancelled, so the block the left click hit is left whole.
 #[test]
 fn the_wand_sets_both_positions_and_leaves_the_block() {
     let Some(mut srv) = boot() else { return };
     let mut c = staff(&mut srv, "Wander");
+    srv.cmd("gamemode creative Wander");
+    c.sync(&mut srv, 2);
     srv.give("Wander", "wooden_axe", 1);
     c.hold(&mut srv, "wooden_axe");
     let (p1, p2) = (BlockPos::new(20, 202, 20), BlockPos::new(23, 204, 22));
@@ -301,7 +303,42 @@ fn the_wand_sets_both_positions_and_leaves_the_block() {
     c.sync(&mut srv, 2);
     assert!(saw(&c, "Second position set"), "the right click did not set position 2");
     assert_eq!(state_at(&srv, p1), before, "the wand's left click changed the block");
- }
+}
+
+/// In Survival the wooden axe is an ordinary tool: the wand must not intercept its clicks, so a right
+/// click strips a log and a left click mines the block instead of setting positions.
+#[test]
+fn the_wand_does_not_intercept_in_survival() {
+    let Some(mut srv) = boot() else { return };
+    let mut c = staff(&mut srv, "Lumberjack");
+    srv.cmd("gamemode survival Lumberjack");
+    c.sync(&mut srv, 2);
+    srv.give("Lumberjack", "wooden_axe", 1);
+    c.hold(&mut srv, "wooden_axe");
+
+    let log = BlockPos::new(2, 200, 0);
+    let oak_log = Block::from_name("minecraft:oak_log").expect("oak_log").default_state();
+    srv.server.overworld_mut().world.set_block(log, oak_log);
+    c.place(&mut srv, log, 1);
+    c.sync(&mut srv, 4);
+    assert_eq!(
+        state_at(&srv, log).block().name(),
+        "minecraft:stripped_oak_log",
+        "the survival wood axe right click was intercepted"
+    );
+    assert!(!saw(&c, "Second position set"), "the survival right click set position 2");
+
+    let tree = BlockPos::new(4, 200, 0);
+    let tree_log = Block::from_name("minecraft:oak_log").expect("oak_log").default_state();
+    srv.server.overworld_mut().world.set_block(tree, tree_log);
+    c.dig(&mut srv, tree, 1);
+    assert_eq!(
+        state_at(&srv, tree).block().name(),
+        "minecraft:air",
+        "the survival wood axe left click was intercepted"
+    );
+    assert!(!saw(&c, "First position set"), "the survival left click set position 1");
+}
 
 /// Audit BMC-09c end to end: a paste whose target reaches past the horizontal
 /// world bound (vanilla `Level.isInWorldBoundsHorizontal`,

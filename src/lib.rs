@@ -1383,8 +1383,16 @@ fn finished_message(kind: JobKind, changed: u64, cancelled: bool) -> String {
     if cancelled { format!("Cancelled. {text}") } else { text }
 }
 
-/// Wand: a left click on a block with the wand is position 1, a right click
-/// position 2. The click is cancelled, so the block is neither broken nor used.
+/// Whether the selection wand intercepts clicks in `game_mode`. Only Creative
+/// mode uses the wand; Survival and Adventure keep ordinary block use so the
+/// wooden axe still chops trees and interacts normally.
+fn wand_intercepts(game_mode: &str) -> bool {
+    game_mode == "creative"
+}
+
+/// Wand in Creative mode: a left click on a block with the wand is position 1,
+/// a right click position 2. The click is cancelled, so the block is neither
+/// broken nor used. Other game modes leave the click to vanilla.
 fn wand_click(e: &mut PlayerInteractEvent) {
     let first = match e.action {
         InteractAction::LeftClickBlock => true,
@@ -1400,6 +1408,10 @@ fn wand_click(e: &mut PlayerInteractEvent) {
     }
     let Some(item_id) = inventory::item_name(item) else { return };
     if !with_state(|s| s.wand_id == item_id) {
+        return;
+    }
+    let Some(info) = server::get_player_info(&e.player) else { return };
+    if !wand_intercepts(&info.game_mode) {
         return;
     }
     let Some(world) = player::world_of(&e.player) else { return };
@@ -1823,5 +1835,14 @@ mod tests {
         forget_job(owner, 11);
         let after = with_state(|s| s.active_jobs.get(owner).cloned());
         assert_eq!(after, None);
+    }
+
+    #[test]
+    fn wand_only_intercepts_in_creative_mode() {
+        assert!(wand_intercepts("creative"));
+        assert!(!wand_intercepts("survival"));
+        assert!(!wand_intercepts("adventure"));
+        assert!(!wand_intercepts("spectator"));
+        assert!(!wand_intercepts(""));
     }
 }

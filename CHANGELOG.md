@@ -2,6 +2,11 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.6.1] - 2026-12-17
+
+### Fixed
+- The wooden axe selection wand now only intercepts block clicks in Creative mode; in Survival and Adventure the click is not cancelled, so the axe chops trees and strips logs normally.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
