@@ -2,6 +2,12 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.6.2] - 2026-12-17
+
+### Fixed
+- Gate brush right-click painting on Creative mode like the selection wand, so bound brush items never cancel Survival or Adventure right-clicks.
+- Accept `worldedit.wand` as well as `worldedit.selection.pos` for wand clicks, so a player granted only `worldedit.wand` gets a working selection wand.
+
 ## [0.6.1] - 2026-12-17
 
 ### Fixed

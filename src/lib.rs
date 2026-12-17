@@ -1390,6 +1390,12 @@ fn wand_intercepts(game_mode: &str) -> bool {
     game_mode == "creative"
 }
 
+/// A wand click accepts `worldedit.selection.pos` or `worldedit.wand`, so a
+/// player granted only the `//wand` node still gets a working wand.
+fn wand_permitted(selection_pos: bool, wand: bool) -> bool {
+    selection_pos || wand
+}
+
 /// Wand in Creative mode: a left click on a block with the wand is position 1,
 /// a right click position 2. The click is cancelled, so the block is neither
 /// broken nor used. Other game modes leave the click to vanilla.
@@ -1403,11 +1409,14 @@ fn wand_click(e: &mut PlayerInteractEvent) {
     if item.is_empty() {
         return;
     }
-    if !allowed(&e.player, NODE_SELECT) {
-        return;
-    }
     let Some(item_id) = inventory::item_name(item) else { return };
     if !with_state(|s| s.wand_id == item_id) {
+        return;
+    }
+    let selection_pos =
+        allowed(&e.player, NODE_SELECT) || player::has_permission(&e.player, NODE_SELECT);
+    let wand = allowed(&e.player, NODE_WAND) || player::has_permission(&e.player, NODE_WAND);
+    if !wand_permitted(selection_pos, wand) {
         return;
     }
     let Some(info) = server::get_player_info(&e.player) else { return };
@@ -1436,6 +1445,10 @@ fn brush_click(e: &mut PlayerInteractEvent) {
         return;
     };
     if !allowed(&uuid, b.permission_node()) {
+        return;
+    }
+    let Some(info) = server::get_player_info(&uuid) else { return };
+    if !wand_intercepts(&info.game_mode) {
         return;
     }
     let Some(world) = player::world_of(&uuid) else { return };
@@ -1844,5 +1857,20 @@ mod tests {
         assert!(!wand_intercepts("adventure"));
         assert!(!wand_intercepts("spectator"));
         assert!(!wand_intercepts(""));
+    }
+
+    #[test]
+    fn brush_click_uses_the_creative_only_gate() {
+        assert!(wand_intercepts("creative"));
+        assert!(!wand_intercepts("survival"));
+        assert!(!wand_intercepts("adventure"));
+    }
+
+    #[test]
+    fn wand_click_accepts_selection_or_wand_permission() {
+        assert!(!wand_permitted(false, false));
+        assert!(wand_permitted(true, false));
+        assert!(wand_permitted(false, true));
+        assert!(wand_permitted(true, true));
     }
 }
