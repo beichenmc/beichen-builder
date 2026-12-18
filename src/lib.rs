@@ -74,7 +74,10 @@ const NODE_REMOVEABOVE: &str = "worldedit.removeabove";
 const NODE_REMOVEBELOW: &str = "worldedit.removebelow";
 const NODE_GEN_SPHERE: &str = "worldedit.generation.sphere";
 const NODE_GEN_CYLINDER: &str = "worldedit.generation.cylinder";
+const NODE_GEN_CONE: &str = "worldedit.generation.cone";
 const NODE_GEN_PYRAMID: &str = "worldedit.generation.pyramid";
+const NODE_FILL: &str = "worldedit.fill";
+const NODE_FILLR: &str = "worldedit.fill.recursive";
 const NODE_CLIP_COPY: &str = "worldedit.clipboard.copy";
 const NODE_CLIP_CUT: &str = "worldedit.clipboard.cut";
 const NODE_CLIP_PASTE: &str = "worldedit.clipboard.paste";
@@ -87,14 +90,17 @@ const NODE_MOVE: &str = "worldedit.region.move";
 const NODE_BRUSH_MASK: &str = "worldedit.brush.options.mask";
 const NODE_BRUSH_SIZE: &str = "worldedit.brush.options.size";
 const NODE_BRUSH_MATERIAL: &str = "worldedit.brush.options.material";
+const NODE_BRUSH_RANGE: &str = "worldedit.brush.options.range";
 const NODES_BRUSH: &[&str] = &[
     "worldedit.brush.sphere",
     "worldedit.brush.cylinder",
     "worldedit.brush.smooth",
+    "worldedit.brush.gravity",
     "worldedit.brush.clipboard",
     NODE_BRUSH_MASK,
     NODE_BRUSH_SIZE,
     NODE_BRUSH_MATERIAL,
+    NODE_BRUSH_RANGE,
 ];
 const NODES_UNDO: &[&str] = &["worldedit.history.undo", "worldedit.history.undo.self"];
 const NODES_REDO: &[&str] = &["worldedit.history.redo", "worldedit.history.redo.self"];
@@ -106,13 +112,13 @@ const NODE_CANCEL: &str = "worldedit.cancel";
 
 /// The roots builder answers to: `//set` is the root `/set` (the client strips one slash). `/rotate`
 /// is vanilla's, so the clipboard rotate is `//rotate`.
-const COMMANDS: [&str; 58] = [
+const COMMANDS: [&str; 62] = [
     "/wand", "/pos1", "/pos2", "/hpos1", "/hpos2", "/sel", "/size", "/expand", "/contract", "/shift", "/outset",
     "/inset", "/set", "/replace", "/walls", "/faces", "/outline", "/center", "/overlay", "/naturalize", "/hollow",
-    "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/pyramid", "/hpyramid", "/count", "/distr",
-    "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/flora", "/extinguish", "/ex",
-    "/removenear", "/replacenear", "/removeabove", "/removebelow", "/copy", "/cut", "/paste", "/rotate", "/flip",
-    "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem",
+    "/smooth", "/line", "/sphere", "/hsphere", "/cyl", "/hcyl", "/cone", "/hcone", "/pyramid", "/hpyramid", "/count",
+    "/distr", "/stack", "/move", "/drain", "/fixwater", "/fixlava", "/thaw", "/snow", "/green", "/flora", "/fill",
+    "/fillr", "/extinguish", "/ex", "/removenear", "/replacenear", "/removeabove", "/removebelow", "/copy", "/cut",
+    "/paste", "/rotate", "/flip", "/brush", "/br", "/mask", "/undo", "/redo", "/cancel", "/schem",
 ];
 
 const DENIED: &str = "You don't have permission to do this.";
@@ -660,6 +666,29 @@ fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_cone(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
+    require(uuid, NODE_GEN_CONE)?;
+    let usage =
+        if hollow { "Usage: //hcone <pattern> <radius> [height]" } else { "Usage: //cone <pattern> <radius> [height]" };
+    let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    let pat = pattern::parse_pattern(pat_str)?;
+    let (rx, rz) = geometry::parse_cyl_radii(rad_str)?;
+    let height: i32 = match args.get(2) {
+        Some(h) => h.parse().map_err(|_| format!("Invalid height '{h}'."))?,
+        None => rx.max(rz).ceil().max(1.0) as i32,
+    };
+    let (center, world) = here(uuid)?;
+    let cap = geometry::effective_cap(config().max_blocks);
+    let positions = geometry::cone(center, rx, rz, height, hollow, cap)?;
+    let n = positions.len();
+    let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x434f_4e45))?;
+    submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
+    reply(Some(uuid), &format!("Generating cone ({n} block(s))..."));
+    Ok(())
+}
+
 fn cmd_pyramid(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     require(uuid, NODE_GEN_PYRAMID)?;
     let usage =
@@ -766,8 +795,13 @@ fn cmd_move(uuid: &str, args: &[String]) -> Result<(), String> {
         None => (Direction::from_look(yaw, pitch), None),
     };
     let leave_pattern = match leave_str {
-        Some(pat) => pattern::parse(pat)?,
-        None => pattern::parse("minecraft:air")?,
+        Some(pat) => pattern::parse_pattern(pat)?,
+        None => pattern::parse_pattern("minecraft:air")?,
+    };
+    let clip = if matches!(leave_pattern, pattern::Pattern::Clipboard) {
+        Some(region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?)
+    } else {
+        None
     };
     let (world, min, max, positions, states) = read_selection_states(uuid)?;
     let write_cap = geometry::effective_cap(config().max_blocks);
@@ -780,6 +814,7 @@ fn cmd_move(uuid: &str, args: &[String]) -> Result<(), String> {
         count,
         skip_air,
         &leave_pattern,
+        clip.as_ref(),
         shape_seed(min, 0x4d4f_5645),
         write_cap,
     )?;
@@ -794,9 +829,14 @@ fn cmd_move(uuid: &str, args: &[String]) -> Result<(), String> {
 
 fn cmd_overlay(uuid: &str, args: &[String]) -> Result<(), String> {
     require(uuid, NODE_REGION_OVERLAY)?;
-    let pattern = pattern::parse(args.first().ok_or("Usage: //overlay <pattern>")?)?;
+    let pat = pattern::parse_pattern(args.first().ok_or("Usage: //overlay <pattern>")?)?;
+    let clip = if matches!(pat, pattern::Pattern::Clipboard) {
+        Some(region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?)
+    } else {
+        None
+    };
     let (world, min, max, _, states) = read_selection_states(uuid)?;
-    let changes = region::build_overlay(min, max, &states, &pattern, shape_seed(min, 0x4f56_4552));
+    let changes = region::build_overlay(min, max, &states, &pat, clip.as_ref(), shape_seed(min, 0x4f56_4552))?;
     if changes.is_empty() {
         reply(Some(uuid), "No exposed surface blocks inside the selection to overlay.");
         return Ok(());
@@ -836,11 +876,24 @@ fn cmd_hollow(uuid: &str, args: &[String]) -> Result<(), String> {
         }
     };
     let fill_pattern = match pat_str {
-        Some(p) => pattern::parse(p)?,
-        None => pattern::parse("minecraft:air")?,
+        Some(p) => pattern::parse_pattern(p)?,
+        None => pattern::parse_pattern("minecraft:air")?,
+    };
+    let clip = if matches!(fill_pattern, pattern::Pattern::Clipboard) {
+        Some(region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?)
+    } else {
+        None
     };
     let (world, min, max, _, states) = read_selection_states(uuid)?;
-    let changes = region::build_hollow(min, max, &states, thickness, &fill_pattern, shape_seed(min, 0x484f_4c4c))?;
+    let changes = region::build_hollow(
+        min,
+        max,
+        &states,
+        thickness,
+        &fill_pattern,
+        clip.as_ref(),
+        shape_seed(min, 0x484f_4c4c),
+    )?;
     if changes.is_empty() {
         reply(Some(uuid), "No interior blocks to hollow out.");
         return Ok(());
@@ -863,6 +916,50 @@ fn scan_around_player(
     let states = world::get_blocks(&world, &wit_positions);
     region::validate_read_states(&states, positions.len())?;
     Ok((world, positions, columns, y_lo, y_hi, states))
+}
+
+fn cmd_fill(uuid: &str, args: &[String], recursive: bool) -> Result<(), String> {
+    require(uuid, if recursive { NODE_FILLR } else { NODE_FILL })?;
+    let usage = if recursive {
+        "Usage: //fillr <pattern> <radius> [depth]"
+    } else {
+        "Usage: //fill <pattern> <radius> [depth]"
+    };
+    let (Some(pat_str), Some(rad_str)) = (args.first(), args.get(1)) else {
+        return Err(usage.into());
+    };
+    let pat = pattern::parse_pattern(pat_str)?;
+    let radius = util::parse_radius(rad_str)?;
+    let depth: i32 = match args.get(2) {
+        Some(d) => util::parse_radius(d)?,
+        None => {
+            if recursive {
+                radius
+            } else {
+                1
+            }
+        }
+    };
+    let (center, world) = here(uuid)?;
+    let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
+    let read_cap = region::effective_read_cap(config().max_blocks);
+    let y_lo = center.y.saturating_sub(depth - 1);
+    let y_hi = center.y;
+    let (positions, columns, y_lo, y_hi) =
+        util::column_grid_range(center, radius, y_lo, y_hi, min_y, max_y_excl, read_cap)?;
+    let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
+    let states = world::get_blocks(&world, &wit_positions);
+    region::validate_read_states(&states, positions.len())?;
+    let targets = util::fill_cavity(center, &columns, y_lo, y_hi, &states, recursive);
+    if targets.is_empty() {
+        reply(Some(uuid), "No air cavity found at your position to fill.");
+        return Ok(());
+    }
+    let n = targets.len();
+    let changes = apply_pattern(uuid, targets, &pat, center, shape_seed(center, 0x4649_4c4c))?;
+    submit(uuid, &world, RegionOp::SetBlocks(changes))?;
+    reply(Some(uuid), &format!("Filling {n} block(s)..."));
+    Ok(())
 }
 
 fn cmd_drain(uuid: &str, args: &[String]) -> Result<(), String> {
@@ -1279,6 +1376,19 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
             reply(Some(uuid), &format!("Updated {item}: {res}."));
             Ok(())
         }
+        brush::BrushCommand::Range(dist) => {
+            require(uuid, NODE_BRUSH_RANGE)?;
+            let item = held_brush_item(uuid)?;
+            let res = with_state(|s| match s.brushes.get_mut(uuid).and_then(|m| m.get_mut(&item)) {
+                Some(b) => {
+                    b.set_range(dist)?;
+                    Ok(b.describe())
+                }
+                None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
+            })?;
+            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            Ok(())
+        }
     }
 }
 
@@ -1453,8 +1563,8 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     }
     let Some(world) = player::world_of(&uuid) else { return };
     let target = match e.action {
-        InteractAction::RightClickBlock => e.pos.clone().or_else(|| player::get_target_block_exact(&uuid, brush::BRUSH_RANGE)),
-        _ => player::get_target_block_exact(&uuid, brush::BRUSH_RANGE),
+        InteractAction::RightClickBlock => e.pos.clone().or_else(|| player::get_target_block_exact(&uuid, b.range)),
+        _ => player::get_target_block_exact(&uuid, b.range),
     };
     let Some(target) = target else {
         e.cancelled = true;
@@ -1535,6 +1645,36 @@ fn brush_click(e: &mut PlayerInteractEvent) {
                 })
             }
         }
+        brush::BrushShape::Gravity { radius, from_max_y } => {
+            let (min_y, max_y_excl) = world::height_range(&world).unwrap_or((-64, 320));
+            let y_lo = center.y.saturating_sub(radius).max(min_y);
+            let y_hi = if from_max_y {
+                max_y_excl.saturating_sub(1)
+            } else {
+                center.y.saturating_add(radius).min(max_y_excl.saturating_sub(1))
+            };
+            if y_lo > y_hi {
+                Err("Brush area is outside world build height.".into())
+            } else {
+                let min = Pos {
+                    x: center.x.saturating_sub(radius),
+                    y: y_lo,
+                    z: center.z.saturating_sub(radius),
+                };
+                let max = Pos {
+                    x: center.x.saturating_add(radius),
+                    y: y_hi,
+                    z: center.z.saturating_add(radius),
+                };
+                let read_cap = region::effective_read_cap(cfg_max);
+                region::box_positions(min, max, cap.min(read_cap)).and_then(|positions| {
+                    let wit_positions: Vec<_> = positions.iter().map(|p| p.wit()).collect();
+                    let states = world::get_blocks(&world, &wit_positions);
+                    region::validate_read_states(&states, positions.len())?;
+                    Ok(region::build_gravity(min, max, &states, b.mask.as_ref()))
+                })
+            }
+        }
         _ => match &b.mask {
             None => b.generate(center, cap, seed, clip_for_pattern.as_ref()),
             Some(mask) => {
@@ -1551,10 +1691,10 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     };
     match blocks {
         Ok(blocks) if blocks.is_empty() => {
-            let msg = if matches!(b.shape, brush::BrushShape::Smooth { .. }) {
-                "Area is already smooth."
-            } else {
-                "No blocks matched the brush mask."
+            let msg = match b.shape {
+                brush::BrushShape::Smooth { .. } => "Area is already smooth.",
+                brush::BrushShape::Gravity { .. } => "No blocks needed settling.",
+                _ => "No blocks matched the brush mask.",
             };
             reply(Some(&uuid), msg);
         }
@@ -1651,6 +1791,8 @@ impl Guest for Builder {
                 "/hsphere" => cmd_sphere(&uuid, &args, true),
                 "/cyl" => cmd_cyl(&uuid, &args, false),
                 "/hcyl" => cmd_cyl(&uuid, &args, true),
+                "/cone" => cmd_cone(&uuid, &args, false),
+                "/hcone" => cmd_cone(&uuid, &args, true),
                 "/pyramid" => cmd_pyramid(&uuid, &args, false),
                 "/hpyramid" => cmd_pyramid(&uuid, &args, true),
                 "/count" => cmd_count(&uuid, &args),
@@ -1664,6 +1806,8 @@ impl Guest for Builder {
                 "/snow" => cmd_snow(&uuid, &args),
                 "/green" => cmd_green(&uuid, &args),
                 "/flora" => cmd_flora(&uuid, &args),
+                "/fill" => cmd_fill(&uuid, &args, false),
+                "/fillr" => cmd_fill(&uuid, &args, true),
                 "/extinguish" | "/ex" => cmd_extinguish(&uuid, &args),
                 "/removenear" => cmd_removenear(&uuid, &args),
                 "/replacenear" => cmd_replacenear(&uuid, &args),
@@ -1740,25 +1884,40 @@ impl Guest for Builder {
             ("/green", 1 | 2) if require(&uuid, NODE_GREEN).is_ok() => filter_prefix(&["-f"], prefix),
             ("/brush" | "/br", 1) if require_any(&uuid, NODES_BRUSH).is_ok() => {
                 filter_prefix(
-                    &["sphere", "cyl", "smooth", "clipboard", "size", "material", "mask", "none", "info"],
+                    &[
+                        "sphere",
+                        "cyl",
+                        "smooth",
+                        "gravity",
+                        "clipboard",
+                        "size",
+                        "material",
+                        "range",
+                        "mask",
+                        "none",
+                        "info",
+                    ],
                     prefix,
                 )
             }
             ("/brush" | "/br", 2) if require_any(&uuid, NODES_BRUSH).is_ok() => match args[0].as_str() {
                 "sphere" | "s" | "cyl" | "cylinder" | "c" => filter_prefix(&["-h", "#clipboard"], prefix),
+                "gravity" | "grav" => filter_prefix(&["-h"], prefix),
                 "clipboard" | "copy" => filter_prefix(&["-a", "-o"], prefix),
                 "material" | "mat" => filter_prefix(&["#clipboard"], prefix),
                 _ => Vec::new(),
             },
             ("/brush" | "/br", 3) if require_any(&uuid, NODES_BRUSH).is_ok() => match args[0].as_str() {
+                "gravity" | "grav" => filter_prefix(&["-h"], prefix),
                 "clipboard" | "copy" => filter_prefix(&["-a", "-o"], prefix),
                 _ => Vec::new(),
             },
             (
-                "/set" | "/walls" | "/faces" | "/outline" | "/center" | "/line" | "/sphere" | "/hsphere" | "/cyl"
-                | "/hcyl" | "/pyramid" | "/hpyramid",
+                "/set" | "/walls" | "/faces" | "/outline" | "/center" | "/overlay" | "/hollow" | "/line" | "/sphere"
+                | "/hsphere" | "/cyl" | "/hcyl" | "/cone" | "/hcone" | "/pyramid" | "/hpyramid" | "/fill" | "/fillr",
                 1,
             ) if prefix.starts_with('#') => filter_prefix(&["#clipboard"], prefix),
+            ("/hollow", 2) if prefix.starts_with('#') => filter_prefix(&["#clipboard"], prefix),
             ("/expand", 1) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(&["vert"], prefix),
             ("/expand", 2 | 3) if require(&uuid, NODE_EXPAND).is_ok() => filter_prefix(DIRECTIONS, prefix),
             ("/contract", 2 | 3) if require(&uuid, NODE_CONTRACT).is_ok() => filter_prefix(DIRECTIONS, prefix),

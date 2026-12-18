@@ -1,11 +1,12 @@
 //! Procedural region geometry (`//walls`, `//faces`, `//sphere`, `//hsphere`,
-//! `//cyl`, `//hcyl`, `//pyramid`, `//hpyramid`) producing bounded
+//! `//cyl`, `//hcyl`, `//cone`, `//hcone`, `//pyramid`, `//hpyramid`) producing bounded
 //! `(BlockPos, BlockState)` lists for `RegionOp::SetBlocks`.
 
 use std::collections::HashSet;
 
 use crate::bindings::beichenmc::plugin::region_jobs::{ClipboardVolume, WeightedState};
 use crate::bindings::beichenmc::plugin::types::BlockPos;
+use crate::pattern::Pattern;
 use crate::selection::Pos;
 
 /// Hard cap on blocks emitted into a single `RegionOp::SetBlocks` vector so
@@ -111,6 +112,23 @@ pub fn assign_clipboard(
         out.push((pos.wit(), state.clone()));
     }
     Ok(out)
+}
+
+/// Apply either a weighted pattern or a tiled `#clipboard` pattern across `positions`.
+pub fn apply_pattern(
+    positions: Vec<Pos>,
+    pattern: &Pattern,
+    origin: Pos,
+    seed: u64,
+    clipboard: Option<&ClipboardVolume>,
+) -> Result<Vec<(BlockPos, String)>, String> {
+    match pattern {
+        Pattern::Weighted(ws) => Ok(assign_pattern(positions, ws, seed)),
+        Pattern::Clipboard => {
+            let clip = clipboard.ok_or("Nothing copied yet (use //copy).")?;
+            assign_clipboard(positions, clip, origin)
+        }
+    }
 }
 
 /// Effective block cap for `SetBlocks` jobs.
@@ -350,6 +368,70 @@ pub fn cylinder(center: Pos, rx: f64, rz: f64, height: i32, hollow: bool, cap: u
                 return Err("Cylinder coordinate overflow.".into());
             };
             out.push(Pos { x, y, z });
+        }
+    }
+    Ok(out)
+}
+
+/// Filled or hollow cone centered at `center` with base radii `(rx, rz)` and `height`
+/// (positive tapers upward `0..height`, negative tapers downward `(height + 1)..=0`).
+pub fn cone(center: Pos, rx: f64, rz: f64, height: i32, hollow: bool, cap: u64) -> Result<Vec<Pos>, String> {
+    if height == 0 {
+        return Err("Cone height must be non-zero.".into());
+    }
+    if height.unsigned_abs() > MAX_CYL_HEIGHT as u32 {
+        return Err(format!("Cone height exceeds the maximum ({MAX_CYL_HEIGHT})."));
+    }
+
+    let layers = height.unsigned_abs() as f64;
+    let y_range = if height > 0 { 0..height } else { (height + 1)..1 };
+    let mut out = Vec::new();
+
+    for dy in y_range {
+        let Some(y) = center.y.checked_add(dy) else {
+            return Err("Cone coordinate overflow.".into());
+        };
+        let step = if height > 0 { dy as f64 } else { (-dy) as f64 };
+        let scale = (1.0 - step / layers).max(0.0);
+        let lrx = rx * scale;
+        let lrz = rz * scale;
+        let rx_e = lrx + 0.5;
+        let rz_e = lrz + 0.5;
+        let inv_rx2 = 1.0 / (rx_e * rx_e);
+        let inv_rz2 = 1.0 / (rz_e * rz_e);
+
+        let inside = |dx: i32, dz: i32| -> bool {
+            let x = dx as f64;
+            let z = dz as f64;
+            x * x * inv_rx2 + z * z * inv_rz2 <= 1.0
+        };
+
+        let ceil_x = lrx.ceil() as i32;
+        let ceil_z = lrz.ceil() as i32;
+        for dz in -ceil_z..=ceil_z {
+            let Some(z) = center.z.checked_add(dz) else {
+                return Err("Cone coordinate overflow.".into());
+            };
+            for dx in -ceil_x..=ceil_x {
+                if !inside(dx, dz) {
+                    continue;
+                }
+                if hollow
+                    && inside(dx + 1, dz)
+                    && inside(dx - 1, dz)
+                    && inside(dx, dz + 1)
+                    && inside(dx, dz - 1)
+                {
+                    continue;
+                }
+                if out.len() as u64 >= cap {
+                    return Err(format!("Too many blocks in cone (max {cap})."));
+                }
+                let Some(x) = center.x.checked_add(dx) else {
+                    return Err("Cone coordinate overflow.".into());
+                };
+                out.push(Pos { x, y, z });
+            }
         }
     }
     Ok(out)
@@ -702,5 +784,33 @@ mod tests {
         let mut bad = clip.clone();
         bad.width = 0;
         assert!(assign_clipboard(vec![origin], &bad, origin).is_err());
+    }
+
+    #[test]
+    fn cone_solid_hollow_inverted_and_caps() {
+        let c = Pos { x: 0, y: 64, z: 0 };
+        let solid = cone(c, 3.0, 3.0, 4, false, 10_000).unwrap();
+        let hollow = cone(c, 3.0, 3.0, 4, true, 10_000).unwrap();
+        assert!(!solid.is_empty());
+        assert!(hollow.len() < solid.len());
+        // Base is at y=64 and apex is at y=67 with fewer blocks than base.
+        let base_count = solid.iter().filter(|p| p.y == 64).count();
+        let top_count = solid.iter().filter(|p| p.y == 67).count();
+        assert!(base_count > top_count);
+        assert!(top_count >= 1);
+        assert!(solid.contains(&Pos { x: 0, y: 67, z: 0 }));
+
+        // Negative height builds inverted cone from y=61..=64 with widest layer at y=64.
+        let inv = cone(c, 3.0, 3.0, -4, false, 10_000).unwrap();
+        assert_eq!(inv.len(), solid.len());
+        let inv_top = inv.iter().filter(|p| p.y == 64).count();
+        let inv_bot = inv.iter().filter(|p| p.y == 61).count();
+        assert_eq!(inv_top, base_count);
+        assert_eq!(inv_bot, top_count);
+
+        // Zero height, excessive height, and cap enforcement.
+        assert!(cone(c, 3.0, 3.0, 0, false, 100).is_err());
+        assert!(cone(c, 3.0, 3.0, MAX_CYL_HEIGHT + 1, false, 100).is_err());
+        assert!(cone(c, 3.0, 3.0, 4, false, 5).is_err());
     }
 }

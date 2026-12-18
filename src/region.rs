@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use crate::bindings::beichenmc::plugin::region_jobs::WeightedState;
+use crate::bindings::beichenmc::plugin::region_jobs::ClipboardVolume;
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::geometry;
-use crate::pattern::GuestMask;
+use crate::pattern::{GuestMask, Pattern};
 use crate::selection::{volume, Direction, Pos};
 
 /// Hard cap on synchronous `world.get-blocks` reads so a single tick never
@@ -208,7 +208,8 @@ pub fn build_move(
     dir: Direction,
     count: i32,
     skip_air: bool,
-    leave_pattern: &[WeightedState],
+    leave_pattern: &Pattern,
+    clipboard: Option<&ClipboardVolume>,
     seed: u64,
     write_cap: u64,
 ) -> Result<(Vec<(BlockPos, String)>, (Pos, Pos)), String> {
@@ -251,7 +252,7 @@ pub fn build_move(
         return Err(format!("Too many blocks in move: {total} (max {write_cap})."));
     }
 
-    let mut out = geometry::assign_pattern(vacated, leave_pattern, seed);
+    let mut out = geometry::apply_pattern(vacated, leave_pattern, min, seed, clipboard)?;
     out.reserve(moved.len());
     for (pos, state) in moved {
         out.push((pos.wit(), state));
@@ -272,9 +273,10 @@ pub fn build_overlay(
     min: Pos,
     max: Pos,
     states: &[String],
-    pattern: &[WeightedState],
+    pattern: &Pattern,
+    clipboard: Option<&ClipboardVolume>,
     seed: u64,
-) -> Vec<(BlockPos, String)> {
+) -> Result<Vec<(BlockPos, String)>, String> {
     let w = (max.x as i64 - min.x as i64 + 1) as usize;
     let h = (max.y as i64 - min.y as i64 + 1) as usize;
     let l = (max.z as i64 - min.z as i64 + 1) as usize;
@@ -296,7 +298,7 @@ pub fn build_overlay(
             }
         }
     }
-    geometry::assign_pattern(targets, pattern, seed)
+    geometry::apply_pattern(targets, pattern, min, seed, clipboard)
 }
 
 fn is_naturalizable(state: &str) -> bool {
@@ -364,7 +366,8 @@ pub fn build_hollow(
     max: Pos,
     states: &[String],
     thickness: u32,
-    pattern: &[WeightedState],
+    pattern: &Pattern,
+    clipboard: Option<&ClipboardVolume>,
     seed: u64,
 ) -> Result<Vec<(BlockPos, String)>, String> {
     if thickness == 0 || thickness > MAX_HOLLOW_THICKNESS {
@@ -447,7 +450,62 @@ pub fn build_hollow(
             }
         }
     }
-    Ok(geometry::assign_pattern(targets, pattern, seed))
+    geometry::apply_pattern(targets, pattern, min, seed, clipboard)
+}
+
+/// Settle non-air blocks downward in each `(x, z)` column of `min..=max`, closing
+/// air gaps (`//brush gravity`). When `mask` is provided, only blocks matching the
+/// mask fall; non-matching non-air blocks stay fixed and act as solid support.
+pub fn build_gravity(
+    min: Pos,
+    max: Pos,
+    states: &[String],
+    mask: Option<&GuestMask>,
+) -> Vec<(BlockPos, String)> {
+    let w = (max.x as i64 - min.x as i64 + 1) as usize;
+    let h = (max.y as i64 - min.y as i64 + 1) as usize;
+    let l = (max.z as i64 - min.z as i64 + 1) as usize;
+    let mut changes = Vec::new();
+    let mut col = Vec::with_capacity(h);
+
+    for lz in 0..l {
+        for lx in 0..w {
+            col.clear();
+            col.resize(h, "minecraft:air");
+            let mut write_y = 0usize;
+            for ly in 0..h {
+                let idx = (ly * l + lz) * w + lx;
+                let s = states[idx].as_str();
+                if is_air(s) {
+                    continue;
+                }
+                if let Some(m) = mask
+                    && !matches_guest_mask(s, m)
+                {
+                    col[ly] = s;
+                    write_y = ly + 1;
+                } else {
+                    col[write_y] = s;
+                    write_y += 1;
+                }
+            }
+            for ly in 0..h {
+                let idx = (ly * l + lz) * w + lx;
+                if states[idx] != col[ly] {
+                    changes.push((
+                        Pos {
+                            x: min.x + lx as i32,
+                            y: min.y + ly as i32,
+                            z: min.z + lz as i32,
+                        }
+                        .wit(),
+                        col[ly].to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    changes
 }
 
 fn subsurface_for<'a>(
@@ -696,11 +754,11 @@ mod tests {
         let max = Pos { x: 2, y: 0, z: 0 }; // x = 0, 1, 2
         let positions = box_positions(min, max, 100).unwrap();
         let states = vec!["minecraft:stone".into(), "minecraft:dirt".into(), "minecraft:sand".into()];
-        let leave = vec![WeightedState { weight: 1.0, state: "minecraft:air".into() }];
+        let leave = crate::pattern::parse_pattern("minecraft:air").unwrap();
 
         // Move east by 1: x=0 becomes air; x=1..=3 become stone, dirt, sand.
         let (changes, (dmin, dmax)) =
-            build_move(min, max, &positions, &states, Direction::East, 1, false, &leave, 1, 100).unwrap();
+            build_move(min, max, &positions, &states, Direction::East, 1, false, &leave, None, 1, 100).unwrap();
         assert_eq!((dmin, dmax), (Pos { x: 1, y: 0, z: 0 }, Pos { x: 3, y: 0, z: 0 }));
         assert_eq!(changes.len(), 4);
         let by_x: BTreeMap<i32, &str> = changes.iter().map(|(p, s)| (p.x, s.as_str())).collect();
@@ -709,6 +767,33 @@ mod tests {
         assert_eq!(by_x[&1], "minecraft:stone");
         assert_eq!(by_x[&2], "minecraft:dirt");
         assert_eq!(by_x[&3], "minecraft:sand");
+
+        // Leave-pattern also supports #clipboard.
+        let clip = ClipboardVolume {
+            width: 1,
+            height: 1,
+            length: 1,
+            offset: BlockPos { x: 0, y: 0, z: 0 },
+            palette: vec!["minecraft:glass".into()],
+            cells: vec![0],
+            block_entities: Vec::new(),
+        };
+        let (clip_changes, _) = build_move(
+            min,
+            max,
+            &positions,
+            &states,
+            Direction::East,
+            1,
+            false,
+            &Pattern::Clipboard,
+            Some(&clip),
+            1,
+            100,
+        )
+        .unwrap();
+        let clip_by_x: BTreeMap<i32, &str> = clip_changes.iter().map(|(p, s)| (p.x, s.as_str())).collect();
+        assert_eq!(clip_by_x[&0], "minecraft:glass");
     }
 
     #[test]
@@ -725,8 +810,8 @@ mod tests {
             "minecraft:air".into(),
             "minecraft:stone".into(),
         ];
-        let pat = vec![WeightedState { weight: 1.0, state: "minecraft:snow".into() }];
-        let changes = build_overlay(min, max, &states, &pat, 7);
+        let pat = crate::pattern::parse_pattern("minecraft:snow").unwrap();
+        let changes = build_overlay(min, max, &states, &pat, None, 7).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].0.x, changes[0].0.y, changes[0].0.z), (0, 1, 0));
         assert_eq!(changes[0].1, "minecraft:snow");
@@ -760,19 +845,52 @@ mod tests {
         let min = Pos { x: 0, y: 0, z: 0 };
         let max = Pos { x: 2, y: 2, z: 2 }; // 3x3x3 solid stone
         let states = vec!["minecraft:stone".to_string(); 27];
-        let air = vec![WeightedState { weight: 1.0, state: "minecraft:air".into() }];
+        let air = crate::pattern::parse_pattern("minecraft:air").unwrap();
 
-        let changes = build_hollow(min, max, &states, 1, &air, 1).unwrap();
+        let changes = build_hollow(min, max, &states, 1, &air, None, 1).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].0.x, changes[0].0.y, changes[0].0.z), (1, 1, 1));
         assert_eq!(changes[0].1, "minecraft:air");
 
         // Thickness 2 on a 3x3x3 cube leaves no interior to hollow.
-        assert!(build_hollow(min, max, &states, 2, &air, 1).unwrap().is_empty());
+        assert!(build_hollow(min, max, &states, 2, &air, None, 1).unwrap().is_empty());
 
         // Invalid thickness rejected.
-        assert!(build_hollow(min, max, &states, 0, &air, 1).is_err());
-        assert!(build_hollow(min, max, &states, MAX_HOLLOW_THICKNESS + 1, &air, 1).is_err());
+        assert!(build_hollow(min, max, &states, 0, &air, None, 1).is_err());
+        assert!(build_hollow(min, max, &states, MAX_HOLLOW_THICKNESS + 1, &air, None, 1).is_err());
+    }
+
+    #[test]
+    fn gravity_settles_blocks_and_respects_immovable_mask() {
+        // 1x5x1 column: y=0 air, y=1 stone, y=2 air, y=3 sand, y=4 gravel.
+        let min = Pos { x: 0, y: 0, z: 0 };
+        let max = Pos { x: 0, y: 4, z: 0 };
+        let states = vec![
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:air".into(),
+            "minecraft:sand".into(),
+            "minecraft:gravel".into(),
+        ];
+
+        // Unmasked: stone->0, sand->1, gravel->2, air->3..=4.
+        let changes = build_gravity(min, max, &states, None);
+        let by_y: BTreeMap<i32, &str> = changes.iter().map(|(p, s)| (p.y, s.as_str())).collect();
+        assert_eq!(by_y.get(&0), Some(&"minecraft:stone"));
+        assert_eq!(by_y.get(&1), Some(&"minecraft:sand"));
+        assert_eq!(by_y.get(&2), Some(&"minecraft:gravel"));
+        assert_eq!(by_y.get(&3), Some(&"minecraft:air"));
+        assert_eq!(by_y.get(&4), Some(&"minecraft:air"));
+
+        // Masked to sand,gravel: stone stays fixed at y=1; sand settles at y=2, gravel at y=3, y=4 air.
+        let mask = crate::pattern::parse_guest_mask("sand,gravel").unwrap();
+        let masked = build_gravity(min, max, &states, Some(&mask));
+        let m_by_y: BTreeMap<i32, &str> = masked.iter().map(|(p, s)| (p.y, s.as_str())).collect();
+        assert_eq!(m_by_y.get(&0), None);
+        assert_eq!(m_by_y.get(&1), None);
+        assert_eq!(m_by_y.get(&2), Some(&"minecraft:sand"));
+        assert_eq!(m_by_y.get(&3), Some(&"minecraft:gravel"));
+        assert_eq!(m_by_y.get(&4), Some(&"minecraft:air"));
     }
 
     #[test]

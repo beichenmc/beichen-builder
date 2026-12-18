@@ -2,7 +2,7 @@
 //! `//thaw`, `//snow`) built over bounded `world.get-blocks` reads and paced
 //! `RegionOp::SetBlocks` writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::bindings::beichenmc::plugin::types::BlockPos;
 use crate::pattern::GuestMask;
@@ -25,15 +25,16 @@ pub fn parse_radius(text: &str) -> Result<i32, String> {
 }
 
 /// Enumerate all positions in a vertical cylinder of horizontal radius `radius`
-/// and vertical span `center.y - radius ..= center.y + radius` clamped to
-/// `min_y..max_y_excl`.
+/// and explicit vertical span `y_lo..=y_hi` (clamped to `min_y..max_y_excl`).
 ///
 /// Positions are grouped by `(x, z)` column (matching `columns`) with `y`
 /// increasing from `y_lo` to `y_hi`, so column `i` occupies
 /// `states[i * height .. (i + 1) * height]`.
-pub fn column_grid(
+pub fn column_grid_range(
     center: Pos,
     radius: i32,
+    y_lo: i32,
+    y_hi: i32,
     min_y: i32,
     max_y_excl: i32,
     cap: u64,
@@ -41,8 +42,8 @@ pub fn column_grid(
     if radius <= 0 || radius > MAX_UTIL_RADIUS {
         return Err(format!("Radius must be between 1 and {MAX_UTIL_RADIUS}."));
     }
-    let y_lo = center.y.saturating_sub(radius).max(min_y);
-    let y_hi = center.y.saturating_add(radius).min(max_y_excl.saturating_sub(1));
+    let y_lo = y_lo.max(min_y);
+    let y_hi = y_hi.min(max_y_excl.saturating_sub(1));
     if y_lo > y_hi {
         return Err("Scan range is outside world build height.".into());
     }
@@ -77,6 +78,96 @@ pub fn column_grid(
         }
     }
     Ok((positions, columns, y_lo, y_hi))
+}
+
+/// Enumerate all positions in a vertical cylinder of horizontal radius `radius`
+/// and vertical span `center.y - radius ..= center.y + radius` clamped to
+/// `min_y..max_y_excl`.
+pub fn column_grid(
+    center: Pos,
+    radius: i32,
+    min_y: i32,
+    max_y_excl: i32,
+    cap: u64,
+) -> Result<(Vec<Pos>, Vec<(i32, i32)>, i32, i32), String> {
+    column_grid_range(
+        center,
+        radius,
+        center.y.saturating_sub(radius),
+        center.y.saturating_add(radius),
+        min_y,
+        max_y_excl,
+        cap,
+    )
+}
+
+/// Flood-fill air positions reachable from `center` within a scanned column grid
+/// (`y_lo..=y_hi`, where `y_hi <= center.y`).
+///
+/// When `recursive` is false (`//fill`), BFS expands horizontally and downward
+/// only (`±x, ±z, -y`). When `recursive` is true (`//fillr`), BFS expands in all
+/// 6 directions (`±x, ±z, ±y`) within `y_lo..=y_hi` so overhangs/caves below
+/// `center.y` are also filled.
+pub fn fill_cavity(
+    center: Pos,
+    columns: &[(i32, i32)],
+    y_lo: i32,
+    y_hi: i32,
+    states: &[String],
+    recursive: bool,
+) -> Vec<Pos> {
+    if center.y < y_lo || center.y > y_hi {
+        return Vec::new();
+    }
+    let height = (i64::from(y_hi) - i64::from(y_lo) + 1) as usize;
+    let col_idx: HashMap<(i32, i32), usize> = columns.iter().enumerate().map(|(i, &c)| (c, i)).collect();
+    let Some(&start_col) = col_idx.get(&(center.x, center.z)) else {
+        return Vec::new();
+    };
+    let start_ly = (center.y - y_lo) as usize;
+    if !region::is_air(&states[start_col * height + start_ly]) {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; columns.len() * height];
+    let mut queue = VecDeque::new();
+    visited[start_col * height + start_ly] = true;
+    queue.push_back((start_col, start_ly));
+
+    let mut filled = Vec::new();
+    while let Some((ci, ly)) = queue.pop_front() {
+        let (x, z) = columns[ci];
+        let y = y_lo + ly as i32;
+        filled.push(Pos { x, y, z });
+
+        // Horizontal neighbors.
+        for (nx, nz) in [(x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] {
+            if let Some(&nci) = col_idx.get(&(nx, nz)) {
+                let idx = nci * height + ly;
+                if !visited[idx] && region::is_air(&states[idx]) {
+                    visited[idx] = true;
+                    queue.push_back((nci, ly));
+                }
+            }
+        }
+        // Downward neighbor.
+        if ly > 0 {
+            let idx = ci * height + (ly - 1);
+            if !visited[idx] && region::is_air(&states[idx]) {
+                visited[idx] = true;
+                queue.push_back((ci, ly - 1));
+            }
+        }
+        // Upward neighbor (only for //fillr, still bounded by y_hi <= center.y).
+        if recursive && ly + 1 < height {
+            let idx = ci * height + (ly + 1);
+            if !visited[idx] && region::is_air(&states[idx]) {
+                visited[idx] = true;
+                queue.push_back((ci, ly + 1));
+            }
+        }
+    }
+    filled
 }
 
 fn split_name_props(state: &str) -> (&str, Option<&str>) {
@@ -615,5 +706,44 @@ mod tests {
             assert!(!cacti.contains(&(x + 1, z)), "adjacent cacti must not be placed");
             assert!(!cacti.contains(&(x, z + 1)), "adjacent cacti must not be placed");
         }
+    }
+
+    #[test]
+    fn fill_cavity_distinguishes_downward_and_recursive_overhangs() {
+        // 3 columns along X: x=0, x=1, x=2 at z=0, y in 0..=2.
+        // Center is at (0, 2, 0).
+        // Wall at (1, 2, 0) = stone, (1, 1, 0) = stone, (1, 0, 0) = air (tunnel under wall).
+        // Pocket behind wall at (2, 0, 0) = air, (2, 1, 0) = air, (2, 2, 0) = air.
+        let cols = vec![(0, 0), (1, 0), (2, 0)];
+        let states = vec![
+            // col (0, 0): y=0..=2 all air
+            "minecraft:air".into(),
+            "minecraft:air".into(),
+            "minecraft:air".into(),
+            // col (1, 0): y=0 air, y=1 stone, y=2 stone
+            "minecraft:air".into(),
+            "minecraft:stone".into(),
+            "minecraft:stone".into(),
+            // col (2, 0): y=0..=2 all air
+            "minecraft:air".into(),
+            "minecraft:air".into(),
+            "minecraft:air".into(),
+        ];
+        let center = Pos { x: 0, y: 2, z: 0 };
+
+        // Non-recursive //fill reaches (0, 0..=2), (1, 0), and (2, 0), but cannot climb up to (2, 1..=2).
+        let flat = fill_cavity(center, &cols, 0, 2, &states, false);
+        assert_eq!(flat.len(), 5);
+        assert!(flat.contains(&Pos { x: 2, y: 0, z: 0 }));
+        assert!(!flat.contains(&Pos { x: 2, y: 1, z: 0 }));
+
+        // Recursive //fillr climbs into the overhang pocket (2, 1) and (2, 2).
+        let rec = fill_cavity(center, &cols, 0, 2, &states, true);
+        assert_eq!(rec.len(), 7);
+        assert!(rec.contains(&Pos { x: 2, y: 1, z: 0 }));
+        assert!(rec.contains(&Pos { x: 2, y: 2, z: 0 }));
+
+        // Starting inside a solid block fills nothing.
+        assert!(fill_cavity(Pos { x: 1, y: 2, z: 0 }, &cols, 0, 2, &states, true).is_empty());
     }
 }

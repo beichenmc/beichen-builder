@@ -21,14 +21,18 @@ pub const MAX_SMOOTH_BRUSH_RADIUS: i32 = 16;
 /// Maximum brush cylinder height.
 pub const MAX_BRUSH_HEIGHT: i32 = 64;
 
-/// Maximum raycast range (in blocks) for brush clicks.
+/// Default raycast range (in blocks) for brush clicks.
 pub const BRUSH_RANGE: f64 = 128.0;
+
+/// Maximum configurable raycast range (in blocks) for `//brush range`.
+pub const MAX_BRUSH_RANGE: f64 = 256.0;
 
 #[derive(Clone, Debug)]
 pub enum BrushShape {
     Sphere { radius: f64, hollow: bool },
     Cylinder { radius: f64, height: i32, hollow: bool },
     Smooth { radius: i32, iterations: u32 },
+    Gravity { radius: i32, from_max_y: bool },
     Clipboard { skip_air: bool, use_origin: bool },
 }
 
@@ -39,6 +43,7 @@ pub struct Brush {
     pub pattern_text: String,
     pub mask: Option<pattern::GuestMask>,
     pub mask_text: Option<String>,
+    pub range: f64,
 }
 
 impl Brush {
@@ -47,26 +52,34 @@ impl Brush {
             BrushShape::Sphere { .. } => "worldedit.brush.sphere",
             BrushShape::Cylinder { .. } => "worldedit.brush.cylinder",
             BrushShape::Smooth { .. } => "worldedit.brush.smooth",
+            BrushShape::Gravity { .. } => "worldedit.brush.gravity",
             BrushShape::Clipboard { .. } => "worldedit.brush.clipboard",
         }
     }
 
     pub fn describe(&self) -> String {
-        let mask_suffix = match &self.mask_text {
-            Some(m) => format!(", mask={m}"),
-            None => String::new(),
-        };
+        let mut extras = String::new();
+        if (self.range - BRUSH_RANGE).abs() > f64::EPSILON {
+            extras.push_str(&format!(", range={}", self.range));
+        }
+        if let Some(m) = &self.mask_text {
+            extras.push_str(&format!(", mask={m}"));
+        }
         match self.shape {
             BrushShape::Sphere { radius, hollow } => {
                 let kind = if hollow { "hollow sphere" } else { "sphere" };
-                format!("{kind} brush (pattern={}, radius={radius}{mask_suffix})", self.pattern_text)
+                format!("{kind} brush (pattern={}, radius={radius}{extras})", self.pattern_text)
             }
             BrushShape::Cylinder { radius, height, hollow } => {
                 let kind = if hollow { "hollow cylinder" } else { "cylinder" };
-                format!("{kind} brush (pattern={}, radius={radius}, height={height}{mask_suffix})", self.pattern_text)
+                format!("{kind} brush (pattern={}, radius={radius}, height={height}{extras})", self.pattern_text)
             }
             BrushShape::Smooth { radius, iterations } => {
-                format!("smooth brush (radius={radius}, iterations={iterations}{mask_suffix})")
+                format!("smooth brush (radius={radius}, iterations={iterations}{extras})")
+            }
+            BrushShape::Gravity { radius, from_max_y } => {
+                let h = if from_max_y { " -h" } else { "" };
+                format!("gravity brush{h} (radius={radius}{extras})")
             }
             BrushShape::Clipboard { skip_air, use_origin } => {
                 let mut flags = Vec::new();
@@ -81,7 +94,7 @@ impl Brush {
                 } else {
                     format!(" {}", flags.join(" "))
                 };
-                format!("clipboard brush{flag_str}{mask_suffix}")
+                format!("clipboard brush{flag_str}{extras}")
             }
         }
     }
@@ -99,11 +112,11 @@ impl Brush {
                 *r = radius;
                 Ok(())
             }
-            BrushShape::Smooth { radius: r, .. } => {
+            BrushShape::Smooth { radius: r, .. } | BrushShape::Gravity { radius: r, .. } => {
                 let rounded = radius.round() as i32;
                 if rounded <= 0 || rounded > MAX_SMOOTH_BRUSH_RADIUS {
                     return Err(format!(
-                        "Smooth brush radius must be between 1 and {MAX_SMOOTH_BRUSH_RADIUS}."
+                        "Brush radius must be between 1 and {MAX_SMOOTH_BRUSH_RADIUS}."
                     ));
                 }
                 *r = rounded;
@@ -115,6 +128,15 @@ impl Brush {
         }
     }
 
+    /// Update the raycast range of a bound brush (`//brush range <distance>`).
+    pub fn set_range(&mut self, range: f64) -> Result<(), String> {
+        if !range.is_finite() || range < 1.0 || range > MAX_BRUSH_RANGE {
+            return Err(format!("Brush range must be between 1 and {MAX_BRUSH_RANGE}."));
+        }
+        self.range = range;
+        Ok(())
+    }
+
     /// Update the pattern of a bound brush (`//brush material <pattern>`).
     pub fn set_material(&mut self, pat: Pattern, text: String) -> Result<(), String> {
         match self.shape {
@@ -123,7 +145,7 @@ impl Brush {
                 self.pattern_text = text;
                 Ok(())
             }
-            BrushShape::Smooth { .. } | BrushShape::Clipboard { .. } => {
+            BrushShape::Smooth { .. } | BrushShape::Gravity { .. } | BrushShape::Clipboard { .. } => {
                 Err("This brush type does not use a material pattern.".into())
             }
         }
@@ -138,7 +160,7 @@ impl Brush {
             BrushShape::Cylinder { radius, height, hollow } => {
                 geometry::cylinder(center, radius, radius, height, hollow, cap)
             }
-            BrushShape::Smooth { .. } | BrushShape::Clipboard { .. } => Ok(Vec::new()),
+            BrushShape::Smooth { .. } | BrushShape::Gravity { .. } | BrushShape::Clipboard { .. } => Ok(Vec::new()),
         }
     }
 
@@ -264,6 +286,7 @@ pub enum BrushCommand {
     Mask(Option<(pattern::GuestMask, String)>),
     Size(f64),
     Material(Pattern, String),
+    Range(f64),
 }
 
 fn parse_radius(s: &str) -> Result<f64, String> {
@@ -277,9 +300,9 @@ fn parse_radius(s: &str) -> Result<f64, String> {
     Ok(r)
 }
 
-/// Parse `//brush <sphere|cyl|smooth|clipboard|size|material|mask|none|info> ...` arguments.
+/// Parse `//brush <sphere|cyl|smooth|gravity|clipboard|size|material|range|mask|none|info> ...` arguments.
 pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
-    let usage = "Usage: //brush <sphere|cyl|smooth|clipboard|size|material|mask|none|info> ...";
+    let usage = "Usage: //brush <sphere|cyl|smooth|gravity|clipboard|size|material|range|mask|none|info> ...";
     let sub = args.first().map(|s| s.to_ascii_lowercase());
     match sub.as_deref() {
         Some("none" | "unbind" | "clear") => Ok(BrushCommand::Unbind),
@@ -292,10 +315,50 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
             let r_str = args.get(1).ok_or("Usage: //brush size <radius>")?;
             Ok(BrushCommand::Size(parse_radius(r_str)?))
         }
+        Some("range") => {
+            let d_str = args.get(1).ok_or("Usage: //brush range <distance>")?;
+            let dist: f64 = d_str.parse().map_err(|_| format!("Invalid brush range '{d_str}'."))?;
+            if !dist.is_finite() || dist < 1.0 || dist > MAX_BRUSH_RANGE {
+                return Err(format!("Brush range must be between 1 and {MAX_BRUSH_RANGE}."));
+            }
+            Ok(BrushCommand::Range(dist))
+        }
         Some("material" | "mat") => {
             let pat_str = args.get(1).ok_or("Usage: //brush material <pattern>")?;
             let pat = pattern::parse_pattern(pat_str)?;
             Ok(BrushCommand::Material(pat, pat_str.clone()))
+        }
+        Some("gravity" | "grav") => {
+            let mut from_max_y = false;
+            let mut radius_str: Option<&str> = None;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "-h" => from_max_y = true,
+                    other if radius_str.is_none() => radius_str = Some(other),
+                    other => {
+                        return Err(format!(
+                            "Unknown gravity brush argument '{other}'. Usage: //brush gravity [radius] [-h]"
+                        ))
+                    }
+                }
+            }
+            let radius: i32 = match radius_str {
+                Some(r) => r.parse().map_err(|_| format!("Invalid gravity brush radius '{r}'."))?,
+                None => 5,
+            };
+            if radius <= 0 || radius > MAX_SMOOTH_BRUSH_RADIUS {
+                return Err(format!(
+                    "Gravity brush radius must be between 1 and {MAX_SMOOTH_BRUSH_RADIUS}."
+                ));
+            }
+            Ok(BrushCommand::Bind(Brush {
+                shape: BrushShape::Gravity { radius, from_max_y },
+                pattern: None,
+                pattern_text: String::new(),
+                mask: None,
+                mask_text: None,
+                range: BRUSH_RANGE,
+            }))
         }
         Some("clipboard" | "copy") => {
             let mut skip_air = false;
@@ -313,6 +376,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 pattern_text: String::new(),
                 mask: None,
                 mask_text: None,
+                range: BRUSH_RANGE,
             }))
         }
         Some("smooth" | "sm") => {
@@ -341,6 +405,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 pattern_text: String::new(),
                 mask: None,
                 mask_text: None,
+                range: BRUSH_RANGE,
             }))
         }
         Some("sphere" | "s") => {
@@ -362,6 +427,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 pattern_text: pat_str.clone(),
                 mask: None,
                 mask_text: None,
+                range: BRUSH_RANGE,
             }))
         }
         Some("cyl" | "cylinder" | "c") => {
@@ -393,6 +459,7 @@ pub fn parse_args(args: &[String]) -> Result<BrushCommand, String> {
                 pattern_text: pat_str.clone(),
                 mask: None,
                 mask_text: None,
+                range: BRUSH_RANGE,
             }))
         }
         _ => Err(usage.into()),
@@ -544,5 +611,33 @@ mod tests {
 
         let all_cells = clipboard_blocks(center, &clip, false, false, 100).unwrap();
         assert_eq!(all_cells.len(), 8);
+    }
+
+    #[test]
+    fn parse_gravity_and_range_brushes() {
+        let BrushCommand::Bind(mut g) = parse_args(&s(&["gravity", "6", "-h"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        assert!(matches!(g.shape, BrushShape::Gravity { radius: 6, from_max_y: true }));
+        assert_eq!(g.permission_node(), "worldedit.brush.gravity");
+        assert!(g.describe().contains("gravity brush -h (radius=6)"));
+        g.set_size(4.0).unwrap();
+        assert!(matches!(g.shape, BrushShape::Gravity { radius: 4, from_max_y: true }));
+        g.set_range(64.0).unwrap();
+        assert_eq!(g.range, 64.0);
+        assert!(g.describe().contains("range=64"));
+        assert!(g.set_range(0.0).is_err());
+        assert!(g.set_range(MAX_BRUSH_RANGE + 1.0).is_err());
+
+        let BrushCommand::Bind(def) = parse_args(&s(&["grav"])).unwrap() else {
+            panic!("expected Bind");
+        };
+        assert!(matches!(def.shape, BrushShape::Gravity { radius: 5, from_max_y: false }));
+
+        assert!(matches!(parse_args(&s(&["range", "48"])).unwrap(), BrushCommand::Range(r) if r == 48.0));
+        assert!(parse_args(&s(&["range", "0"])).is_err());
+        assert!(parse_args(&s(&["range", "999"])).is_err());
+        assert!(parse_args(&s(&["gravity", "0"])).is_err());
+        assert!(parse_args(&s(&["gravity", "-x"])).is_err());
     }
 }

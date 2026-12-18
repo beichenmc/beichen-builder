@@ -2,6 +2,15 @@
 
 All notable changes to `beichen-builder` are documented in this file.
 
+## [0.7.0] - 2026-12-18
+
+### Added
+- Procedural cone generation commands `//cone <pattern> <radius> [height]` and `//hcone <pattern> <radius> [height]` (`worldedit.generation.cone`), supporting elliptical radii (`rx,rz`), inverted cones via negative heights, and `#clipboard` tiling patterns.
+- Flood-fill cavity commands `//fill <pattern> <radius> [depth]` (`worldedit.fill`, horizontal + downward BFS) and `//fillr <pattern> <radius> [depth]` (`worldedit.fill.recursive`, 6-directional BFS into overhangs at or below player Y), supporting `#clipboard` patterns with bounded scans.
+- Gravity brush `//brush gravity [radius] [-h]` (`worldedit.brush.gravity`) settling blocks downward in each column while respecting `//mask` as immovable obstacles, and per-brush raycast range modifier `//brush range <distance>` (`worldedit.brush.options.range`, `1..=256`).
+- Completed `#clipboard` tiling pattern support across `//overlay`, `//hollow`, and `//move` leave-patterns.
+- Updated `plugin.toml` (62 commands), tab completion, and added 4 new native unit tests (60 total).
+
 ## [0.6.2] - 2026-12-17
 
 ### Fixed
