@@ -15,6 +15,7 @@
 mod bindings;
 mod brush;
 mod clipboard;
+mod fmt;
 mod geometry;
 mod pattern;
 mod region;
@@ -223,8 +224,16 @@ fn reply(to: Option<&str>, text: &str) {
         Some(uuid) => ChatTarget::Player(uuid.to_string()),
         None => ChatTarget::Console,
     };
-    let json = serde_json::json!({ "text": text }).to_string();
-    server::send_chat(&target, &json);
+    server::send_chat(&target, &fmt::to_json(text));
+}
+
+/// Send an error or `Usage: ...` reply styled in red (or yellow/light_purple/white for usage).
+fn reply_err(to: Option<&str>, message: &str) {
+    let target = match to {
+        Some(uuid) => ChatTarget::Player(uuid.to_string()),
+        None => ChatTarget::Console,
+    };
+    server::send_chat(&target, &fmt::error_to_json(message));
 }
 
 /// The player's feet block, world, yaw, and pitch.
@@ -262,13 +271,13 @@ fn set_point(uuid: &str, world: &str, first: bool, pos: Pos) -> String {
         let count = match (sel.pos1, sel.pos2) {
             (Some(a), Some(b)) => {
                 let (min, max) = corners(a, b);
-                format!(" ({} block(s) selected)", volume(min, max))
+                format!(" <gray>(</gray><white>{}</white> <gray>block(s) selected)</gray>", volume(min, max))
             }
             _ => String::new(),
         };
         (count, if first { "First" } else { "Second" })
     });
-    format!("{which} position set to ({}, {}, {}){count}.", pos.x, pos.y, pos.z)
+    format!("{which} position set to <gray>(</gray><white>{}</white><gray>, </gray><white>{}</white><gray>, </gray><white>{}</white><gray>)</gray>{count}<light_purple>.</light_purple>", pos.x, pos.y, pos.z)
 }
 
 /// The player's raw `(pos1, pos2)` selection endpoints in their current world.
@@ -337,7 +346,7 @@ fn cmd_wand(uuid: &str) -> Result<(), String> {
     require(uuid, NODE_WAND)?;
     let item = wand_name(&config().wand_item);
     player::give_item(uuid, &item, 1).map_err(|e| format!("Cannot give the wand: {e}"))?;
-    reply(Some(uuid), "Wand given. Left click: position 1. Right click: position 2.");
+    reply(Some(uuid), "Wand given. <gray>Left click:</gray> <white>position 1</white><gray>. Right click:</gray> <white>position 2</white><gray>.</gray>");
     Ok(())
 }
 
@@ -396,7 +405,7 @@ fn cmd_expand(uuid: &str, args: &[String]) -> Result<(), String> {
         update_selection(uuid, &world, new_min, new_max);
         reply(
             Some(uuid),
-            &format!("Region expanded vertically to y={min_y}..={top_y} ({} block(s) selected).", volume(new_min, new_max)),
+            &format!("Region expanded vertically to <white>y={min_y}..={top_y}</white> <gray>(</gray><white>{}</white> <gray>block(s) selected).</gray>", volume(new_min, new_max)),
         );
         return Ok(());
     }
@@ -406,7 +415,7 @@ fn cmd_expand(uuid: &str, args: &[String]) -> Result<(), String> {
     update_selection(uuid, &world, new_min, new_max);
     reply(
         Some(uuid),
-        &format!("Region expanded {} ({} block(s) selected).", dir.name(), volume(new_min, new_max)),
+        &format!("Region expanded <white>{}</white> <gray>(</gray><white>{}</white> <gray>block(s) selected).</gray>", dir.name(), volume(new_min, new_max)),
     );
     Ok(())
 }
@@ -421,7 +430,7 @@ fn cmd_contract(uuid: &str, args: &[String]) -> Result<(), String> {
     update_selection(uuid, &world, new_min, new_max);
     reply(
         Some(uuid),
-        &format!("Region contracted {} ({} block(s) selected).", dir.name(), volume(new_min, new_max)),
+        &format!("Region contracted <white>{}</white> <gray>(</gray><white>{}</white> <gray>block(s) selected).</gray>", dir.name(), volume(new_min, new_max)),
     );
     Ok(())
 }
@@ -438,7 +447,7 @@ fn cmd_shift(uuid: &str, args: &[String]) -> Result<(), String> {
     };
     let (new_min, new_max) = selection::shift(min, max, dir, amount)?;
     update_selection(uuid, &world, new_min, new_max);
-    reply(Some(uuid), &format!("Region shifted {amount} block(s) {}.", dir.name()));
+    reply(Some(uuid), &format!("Region shifted <white>{amount}</white> <gray>block(s)</gray> <white>{}</white><light_purple>.</light_purple>", dir.name()));
     Ok(())
 }
 
@@ -469,7 +478,7 @@ fn cmd_outset_inset(uuid: &str, args: &[String], grow: bool) -> Result<(), Strin
     };
     update_selection(uuid, &world, new_min, new_max);
     let verb = if grow { "outset" } else { "inset" };
-    reply(Some(uuid), &format!("Region {verb} by {amount} ({} block(s) selected).", volume(new_min, new_max)));
+    reply(Some(uuid), &format!("Region {verb} by <white>{amount}</white> <gray>(</gray><white>{}</white> <gray>block(s) selected).</gray>", volume(new_min, new_max)));
     Ok(())
 }
 
@@ -493,7 +502,7 @@ fn cmd_size(uuid: &str) -> Result<(), String> {
         max.y as i64 - min.y as i64 + 1,
         max.z as i64 - min.z as i64 + 1,
     );
-    reply(Some(uuid), &format!("Selection: {w}x{h}x{l} ({} block(s)).", volume(min, max)));
+    reply(Some(uuid), &format!("Selection: <white>{w}x{h}x{l}</white> <gray>(</gray><white>{}</white> <gray>block(s)).</gray>", volume(min, max)));
     Ok(())
 }
 
@@ -521,7 +530,7 @@ fn cmd_set(uuid: &str, args: &[String]) -> Result<(), String> {
             let (world, min, max) = selection(uuid)?;
             let n = volume(min, max);
             submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern }))?;
-            reply(Some(uuid), &format!("Setting {n} block(s)..."));
+            reply(Some(uuid), &format!("<gray>Setting</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
             Ok(())
         }
         pattern::Pattern::Clipboard => {
@@ -531,7 +540,7 @@ fn cmd_set(uuid: &str, args: &[String]) -> Result<(), String> {
             let n = positions.len();
             let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x5345_5420))?;
             submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-            reply(Some(uuid), &format!("Setting {n} block(s) from clipboard..."));
+            reply(Some(uuid), &format!("<gray>Setting</gray> <light_purple>{n}</light_purple> <gray>block(s) from clipboard...</gray>"));
             Ok(())
         }
     }
@@ -546,13 +555,13 @@ fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
             let (world, min, _, positions, states) = read_selection_states(uuid)?;
             let matched = region::filter_positions_by_mask(positions, &states, &mask);
             if matched.is_empty() {
-                reply(Some(uuid), "No non-air blocks in selection to replace.");
+                reply(Some(uuid), "<yellow>No non-air blocks in selection to replace.</yellow>");
                 return Ok(());
             }
             let n = matched.len();
             let blocks = apply_pattern(uuid, matched, &pat, min, shape_seed(min, 0x5245_504c))?;
             submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-            reply(Some(uuid), &format!("Replacing {n} non-air block(s)..."));
+            reply(Some(uuid), &format!("<gray>Replacing</gray> <light_purple>{n}</light_purple> <gray>non-air block(s)...</gray>"));
             Ok(())
         }
         [mask_str, pat_str] => {
@@ -562,20 +571,20 @@ fn cmd_replace(uuid: &str, args: &[String]) -> Result<(), String> {
                 let (world, min, _, positions, states) = read_selection_states(uuid)?;
                 let matched = region::filter_positions_by_mask(positions, &states, &mask);
                 if matched.is_empty() {
-                    reply(Some(uuid), "No blocks matched the mask.");
+                    reply(Some(uuid), "<yellow>No blocks matched the mask.</yellow>");
                     return Ok(());
                 }
                 let n = matched.len();
                 let blocks = apply_pattern(uuid, matched, &pat, min, shape_seed(min, 0x5245_504c))?;
                 submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-                reply(Some(uuid), &format!("Replacing {n} block(s)..."));
+                reply(Some(uuid), &format!("<gray>Replacing</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
                 Ok(())
             } else {
                 let mask = pattern::parse_mask(mask_str)?;
                 let pattern::Pattern::Weighted(pattern) = pat else { unreachable!() };
                 let (world, min, max) = selection(uuid)?;
                 submit(uuid, &world, RegionOp::Replace(ReplaceOp { min: min.wit(), max: max.wit(), mask, pattern }))?;
-                reply(Some(uuid), "Replacing blocks...");
+                reply(Some(uuid), "<gray>Replacing blocks...</gray>");
                 Ok(())
             }
         }
@@ -596,7 +605,7 @@ fn cmd_walls(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x5741_4c4c))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Setting {n} wall block(s)..."));
+    reply(Some(uuid), &format!("<gray>Setting</gray> <light_purple>{n}</light_purple> <gray>wall block(s)...</gray>"));
     Ok(())
 }
 
@@ -609,7 +618,7 @@ fn cmd_faces(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x4641_4345))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Setting {n} face block(s)..."));
+    reply(Some(uuid), &format!("<gray>Setting</gray> <light_purple>{n}</light_purple> <gray>face block(s)...</gray>"));
     Ok(())
 }
 
@@ -621,7 +630,7 @@ fn cmd_center(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, min, shape_seed(min, 0x4345_4e54))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Setting {n} center block(s)..."));
+    reply(Some(uuid), &format!("<gray>Setting</gray> <light_purple>{n}</light_purple> <gray>center block(s)...</gray>"));
     Ok(())
 }
 
@@ -639,7 +648,7 @@ fn cmd_sphere(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x5350_4852))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Generating sphere ({n} block(s))..."));
+    reply(Some(uuid), &format!("<gray>Generating sphere (</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>"));
     Ok(())
 }
 
@@ -662,7 +671,7 @@ fn cmd_cyl(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x4359_4c49))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Generating cylinder ({n} block(s))..."));
+    reply(Some(uuid), &format!("<gray>Generating cylinder (</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>"));
     Ok(())
 }
 
@@ -685,7 +694,7 @@ fn cmd_cone(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x434f_4e45))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Generating cone ({n} block(s))..."));
+    reply(Some(uuid), &format!("<gray>Generating cone (</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>"));
     Ok(())
 }
 
@@ -704,7 +713,7 @@ fn cmd_pyramid(uuid: &str, args: &[String], hollow: bool) -> Result<(), String> 
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, center, shape_seed(center, 0x5059_5241))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Generating pyramid ({n} block(s))..."));
+    reply(Some(uuid), &format!("<gray>Generating pyramid (</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>"));
     Ok(())
 }
 
@@ -724,7 +733,7 @@ fn cmd_count(uuid: &str, args: &[String]) -> Result<(), String> {
     let mask = pattern::parse_guest_mask(mask_str)?;
     let (_, _, _, _, states) = read_selection_states(uuid)?;
     let matched = region::count_matching(&states, &mask);
-    reply(Some(uuid), &format!("Counted {matched} matching block(s) out of {}.", states.len()));
+    reply(Some(uuid), &format!("Counted <white>{matched}</white> <gray>matching block(s) out of</gray> <white>{}</white><light_purple>.</light_purple>", states.len()));
     Ok(())
 }
 
@@ -734,7 +743,7 @@ fn cmd_distr(uuid: &str, args: &[String]) -> Result<(), String> {
     let (_, _, _, _, states) = read_selection_states(uuid)?;
     let entries = region::distribution(&states, separate_states);
     for line in region::format_distribution(&entries, states.len() as u64, 15) {
-        reply(Some(uuid), &line);
+        reply(Some(uuid), &format!("<gray>{line}</gray>"));
     }
     Ok(())
 }
@@ -767,7 +776,7 @@ fn cmd_stack(uuid: &str, args: &[String]) -> Result<(), String> {
     if shift_sel {
         update_selection(uuid, &world, last_min, last_max);
     }
-    reply(Some(uuid), &format!("Stacking {count} time(s) {} ({n} block(s))...", dir.name()));
+    reply(Some(uuid), &format!("<gray>Stacking</gray> <white>{count}</white> <gray>time(s)</gray> <white>{}</white> <gray>(</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>", dir.name()));
     Ok(())
 }
 
@@ -823,7 +832,7 @@ fn cmd_move(uuid: &str, args: &[String]) -> Result<(), String> {
     if shift_sel {
         update_selection(uuid, &world, dest_min, dest_max);
     }
-    reply(Some(uuid), &format!("Moving {count} block(s) {} ({n} block(s) queued)...", dir.name()));
+    reply(Some(uuid), &format!("<gray>Moving</gray> <white>{count}</white> <gray>block(s)</gray> <white>{}</white> <gray>(</gray><light_purple>{n}</light_purple> <gray>block(s) queued)...</gray>", dir.name()));
     Ok(())
 }
 
@@ -838,12 +847,12 @@ fn cmd_overlay(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, min, max, _, states) = read_selection_states(uuid)?;
     let changes = region::build_overlay(min, max, &states, &pat, clip.as_ref(), shape_seed(min, 0x4f56_4552))?;
     if changes.is_empty() {
-        reply(Some(uuid), "No exposed surface blocks inside the selection to overlay.");
+        reply(Some(uuid), "<yellow>No exposed surface blocks inside the selection to overlay.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Overlaying {n} block(s)..."));
+    reply(Some(uuid), &format!("<gray>Overlaying</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
     Ok(())
 }
 
@@ -852,12 +861,12 @@ fn cmd_naturalize(uuid: &str) -> Result<(), String> {
     let (world, min, max, _, states) = read_selection_states(uuid)?;
     let changes = region::build_naturalize(min, max, &states);
     if changes.is_empty() {
-        reply(Some(uuid), "No naturalizable blocks needed changes.");
+        reply(Some(uuid), "<yellow>No naturalizable blocks needed changes.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Naturalizing {n} block(s)..."));
+    reply(Some(uuid), &format!("<gray>Naturalizing</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
     Ok(())
 }
 
@@ -895,12 +904,12 @@ fn cmd_hollow(uuid: &str, args: &[String]) -> Result<(), String> {
         shape_seed(min, 0x484f_4c4c),
     )?;
     if changes.is_empty() {
-        reply(Some(uuid), "No interior blocks to hollow out.");
+        reply(Some(uuid), "<yellow>No interior blocks to hollow out.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Hollowing {n} interior block(s)..."));
+    reply(Some(uuid), &format!("<gray>Hollowing</gray> <light_purple>{n}</light_purple> <gray>interior block(s)...</gray>"));
     Ok(())
 }
 
@@ -952,13 +961,13 @@ fn cmd_fill(uuid: &str, args: &[String], recursive: bool) -> Result<(), String> 
     region::validate_read_states(&states, positions.len())?;
     let targets = util::fill_cavity(center, &columns, y_lo, y_hi, &states, recursive);
     if targets.is_empty() {
-        reply(Some(uuid), "No air cavity found at your position to fill.");
+        reply(Some(uuid), "<yellow>No air cavity found at your position to fill.</yellow>");
         return Ok(());
     }
     let n = targets.len();
     let changes = apply_pattern(uuid, targets, &pat, center, shape_seed(center, 0x4649_4c4c))?;
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Filling {n} block(s)..."));
+    reply(Some(uuid), &format!("<gray>Filling</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
     Ok(())
 }
 
@@ -978,12 +987,12 @@ fn cmd_drain(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_drain(&positions, &states, include_waterlogged);
     if changes.is_empty() {
-        reply(Some(uuid), "No fluids found to drain.");
+        reply(Some(uuid), "<yellow>No fluids found to drain.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Draining {n} fluid block(s)..."));
+    reply(Some(uuid), &format!("<gray>Draining</gray> <light_purple>{n}</light_purple> <gray>fluid block(s)...</gray>"));
     Ok(())
 }
 
@@ -994,12 +1003,12 @@ fn cmd_fix_fluid(uuid: &str, args: &[String], fluid: &str, node: &str, label: &s
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_fix_fluid(&positions, &states, fluid);
     if changes.is_empty() {
-        reply(Some(uuid), &format!("No flowing {label} found to fix."));
+        reply(Some(uuid), &format!("<yellow>No flowing {label} found to fix.</yellow>"));
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Fixing {n} flowing {label} block(s)..."));
+    reply(Some(uuid), &format!("<gray>Fixing</gray> <light_purple>{n}</light_purple> <gray>flowing {label} block(s)...</gray>"));
     Ok(())
 }
 
@@ -1009,12 +1018,12 @@ fn cmd_thaw(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_thaw(&positions, &states);
     if changes.is_empty() {
-        reply(Some(uuid), "No snow or ice found to thaw.");
+        reply(Some(uuid), "<yellow>No snow or ice found to thaw.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Thawing {n} block(s)..."));
+    reply(Some(uuid), &format!("<gray>Thawing</gray> <light_purple>{n}</light_purple> <gray>block(s)...</gray>"));
     Ok(())
 }
 
@@ -1024,12 +1033,12 @@ fn cmd_snow(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, _, columns, y_lo, y_hi, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_snow(&columns, y_lo, y_hi, &states);
     if changes.is_empty() {
-        reply(Some(uuid), "No surfaces found to cover with snow.");
+        reply(Some(uuid), "<yellow>No surfaces found to cover with snow.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Covering {n} block(s) with snow/ice..."));
+    reply(Some(uuid), &format!("<gray>Covering</gray> <light_purple>{n}</light_purple> <gray>block(s) with snow/ice...</gray>"));
     Ok(())
 }
 
@@ -1050,12 +1059,12 @@ fn cmd_smooth(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, min, max, _, states) = read_selection_states(uuid)?;
     let changes = region::build_smooth(min, max, &states, iterations, mask.as_ref())?;
     if changes.is_empty() {
-        reply(Some(uuid), "Selection is already smooth.");
+        reply(Some(uuid), "<yellow>Selection is already smooth.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Smoothing terrain ({n} block(s), {iterations} pass(es))..."));
+    reply(Some(uuid), &format!("<gray>Smoothing terrain (</gray><light_purple>{n}</light_purple> <gray>block(s),</gray> <white>{iterations}</white> <gray>pass(es))...</gray>"));
     Ok(())
 }
 
@@ -1074,7 +1083,7 @@ fn cmd_line(uuid: &str, args: &[String]) -> Result<(), String> {
     let n = positions.len();
     let blocks = apply_pattern(uuid, positions, &pat, pos1, shape_seed(pos1, 0x4c49_4e45))?;
     submit(uuid, &world, RegionOp::SetBlocks(blocks))?;
-    reply(Some(uuid), &format!("Drawing line ({n} block(s))..."));
+    reply(Some(uuid), &format!("<gray>Drawing line (</gray><light_purple>{n}</light_purple> <gray>block(s))...</gray>"));
     Ok(())
 }
 
@@ -1094,12 +1103,12 @@ fn cmd_green(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, _, columns, y_lo, y_hi, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_green(&columns, y_lo, y_hi, &states, include_coarse);
     if changes.is_empty() {
-        reply(Some(uuid), "No exposed dirt found to grass.");
+        reply(Some(uuid), "<yellow>No exposed dirt found to grass.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Greening {n} dirt block(s)..."));
+    reply(Some(uuid), &format!("<gray>Greening</gray> <light_purple>{n}</light_purple> <gray>dirt block(s)...</gray>"));
     Ok(())
 }
 
@@ -1113,12 +1122,12 @@ fn cmd_flora(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, _, columns, y_lo, y_hi, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_flora(&columns, y_lo, y_hi, &states, shape_seed(center, 0x464c_4f52));
     if changes.is_empty() {
-        reply(Some(uuid), "No suitable grass or sand surfaces found for flora.");
+        reply(Some(uuid), "<yellow>No suitable grass or sand surfaces found for flora.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Placing {n} flora block(s)..."));
+    reply(Some(uuid), &format!("<gray>Placing</gray> <light_purple>{n}</light_purple> <gray>flora block(s)...</gray>"));
     Ok(())
 }
 
@@ -1131,12 +1140,12 @@ fn cmd_extinguish(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_extinguish(&positions, &states);
     if changes.is_empty() {
-        reply(Some(uuid), "No fire found to extinguish.");
+        reply(Some(uuid), "<yellow>No fire found to extinguish.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Extinguishing {n} fire block(s)..."));
+    reply(Some(uuid), &format!("<gray>Extinguishing</gray> <light_purple>{n}</light_purple> <gray>fire block(s)...</gray>"));
     Ok(())
 }
 
@@ -1152,12 +1161,12 @@ fn cmd_removenear(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let changes = util::build_removenear(&positions, &states, &mask);
     if changes.is_empty() {
-        reply(Some(uuid), "No matching blocks found nearby.");
+        reply(Some(uuid), "<yellow>No matching blocks found nearby.</yellow>");
         return Ok(());
     }
     let n = changes.len();
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Removing {n} matching block(s)..."));
+    reply(Some(uuid), &format!("<gray>Removing</gray> <light_purple>{n}</light_purple> <gray>matching block(s)...</gray>"));
     Ok(())
 }
 
@@ -1174,13 +1183,13 @@ fn cmd_replacenear(uuid: &str, args: &[String]) -> Result<(), String> {
     let (world, positions, _, _, _, states) = scan_around_player(uuid, radius)?;
     let matched = region::filter_positions_by_mask(positions, &states, &mask);
     if matched.is_empty() {
-        reply(Some(uuid), "No matching blocks found nearby.");
+        reply(Some(uuid), "<yellow>No matching blocks found nearby.</yellow>");
         return Ok(());
     }
     let n = matched.len();
     let changes = apply_pattern(uuid, matched, &pat, center, shape_seed(center, 0x524e_4541))?;
     submit(uuid, &world, RegionOp::SetBlocks(changes))?;
-    reply(Some(uuid), &format!("Replacing {n} matching block(s) nearby..."));
+    reply(Some(uuid), &format!("<gray>Replacing</gray> <light_purple>{n}</light_purple> <gray>matching block(s) nearby...</gray>"));
     Ok(())
 }
 
@@ -1200,7 +1209,7 @@ fn cmd_remove_vertical(uuid: &str, args: &[String], above: bool) -> Result<(), S
     let air = pattern::parse("minecraft:air")?;
     submit(uuid, &world, RegionOp::Fill(FillOp { min: min.wit(), max: max.wit(), pattern: air }))?;
     let dir_label = if above { "above" } else { "below" };
-    reply(Some(uuid), &format!("Removing blocks {dir_label} ({} block(s))...", volume(min, max)));
+    reply(Some(uuid), &format!("<gray>Removing blocks {dir_label} (</gray><light_purple>{}</light_purple> <gray>block(s))...</gray>", volume(min, max)));
     Ok(())
 }
 
@@ -1209,7 +1218,7 @@ fn cmd_copy(uuid: &str, cut: bool) -> Result<(), String> {
     let (origin, _) = here(uuid)?;
     let (world, min, max) = selection(uuid)?;
     submit(uuid, &world, RegionOp::Copy(CopyOp { min: min.wit(), max: max.wit(), origin: origin.wit(), cut }))?;
-    reply(Some(uuid), if cut { "Cutting..." } else { "Copying..." });
+    reply(Some(uuid), if cut { "<gray>Cutting...</gray>" } else { "<gray>Copying...</gray>" });
     Ok(())
 }
 
@@ -1218,7 +1227,7 @@ fn cmd_paste(uuid: &str, args: &[String]) -> Result<(), String> {
     let skip_air = args.first().is_some_and(|a| a == "-a");
     let (at, world) = here(uuid)?;
     submit(uuid, &world, RegionOp::Paste(PasteOp { at: at.wit(), skip_air }))?;
-    reply(Some(uuid), "Pasting...");
+    reply(Some(uuid), "<gray>Pasting...</gray>");
     Ok(())
 }
 
@@ -1238,11 +1247,11 @@ fn cmd_rotate(uuid: &str, args: &[String]) -> Result<(), String> {
     let turns = parse_rotation(arg)?;
     if turns == 0 {
         region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
-        reply(Some(uuid), "Rotated the clipboard by 0°.");
+        reply(Some(uuid), "Rotated the clipboard by <white>0°</white><light_purple>.</light_purple>");
         return Ok(());
     }
     region_jobs::rotate_clipboard(uuid, turns)?;
-    reply(Some(uuid), &format!("Rotated the clipboard by {}°.", u32::from(turns) * 90));
+    reply(Some(uuid), &format!("Rotated the clipboard by <white>{}°</white><light_purple>.</light_purple>", u32::from(turns) * 90));
     Ok(())
 }
 
@@ -1257,7 +1266,7 @@ fn cmd_flip(uuid: &str, args: &[String]) -> Result<(), String> {
     let clip = region_jobs::get_clipboard(uuid).ok_or(NOTHING_COPIED)?;
     let flipped = clipboard::flip(&clip, axis)?;
     region_jobs::set_clipboard(uuid, &flipped)?;
-    reply(Some(uuid), &format!("Flipped the clipboard ({}).", axis.name()));
+    reply(Some(uuid), &format!("Flipped the clipboard <gray>(</gray><white>{}</white><gray>).</gray>", axis.name()));
     Ok(())
 }
 
@@ -1294,8 +1303,8 @@ fn set_brush_mask(uuid: &str, mask: Option<(pattern::GuestMask, String)>) -> Res
         return Err(format!("No brush bound to {item}. Bind one first with //brush."));
     }
     match mask {
-        Some((_, text)) => reply(Some(uuid), &format!("Brush mask set to '{text}' on {item}.")),
-        None => reply(Some(uuid), &format!("Brush mask cleared on {item}.")),
+        Some((_, text)) => reply(Some(uuid), &format!("Brush mask set to <white>'{text}'</white> <gray>on</gray> <white>{item}</white><light_purple>.</light_purple>")),
+        None => reply(Some(uuid), &format!("Brush mask cleared on <white>{item}</white><light_purple>.</light_purple>")),
     }
     Ok(())
 }
@@ -1318,7 +1327,7 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
             with_state(|s| {
                 s.brushes.entry(uuid.to_string()).or_default().insert(item.clone(), b);
             });
-            reply(Some(uuid), &format!("Bound {desc} to {item}."));
+            reply(Some(uuid), &format!("Bound <white>{desc}</white> <gray>to</gray> <white>{item}</white><light_purple>.</light_purple>"));
             Ok(())
         }
         brush::BrushCommand::Unbind => {
@@ -1327,9 +1336,9 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
                 s.brushes.get_mut(uuid).and_then(|map| map.remove(&item)).is_some()
             });
             if removed {
-                reply(Some(uuid), &format!("Unbound brush from {item}."));
+                reply(Some(uuid), &format!("Unbound brush from <white>{item}</white><light_purple>.</light_purple>"));
             } else {
-                reply(Some(uuid), &format!("No brush bound to {item}."));
+                reply(Some(uuid), &format!("<yellow>No brush bound to</yellow> <white>{item}</white><yellow>.</yellow>"));
             }
             Ok(())
         }
@@ -1341,10 +1350,10 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
                     .unwrap_or_default()
             });
             if bound.is_empty() {
-                reply(Some(uuid), "No brushes bound.");
+                reply(Some(uuid), "<yellow>No brushes bound.</yellow>");
             } else {
                 for (item, desc) in bound {
-                    reply(Some(uuid), &format!("{item}: {desc}"));
+                    reply(Some(uuid), &format!("<white>{item}</white><dark_gray>:</dark_gray> <gray>{desc}</gray>"));
                 }
             }
             Ok(())
@@ -1360,7 +1369,7 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
                 }
                 None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
             })?;
-            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            reply(Some(uuid), &format!("Updated <white>{item}</white><dark_gray>:</dark_gray> <gray>{res}.</gray>"));
             Ok(())
         }
         brush::BrushCommand::Material(pat, text) => {
@@ -1373,7 +1382,7 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
                 }
                 None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
             })?;
-            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            reply(Some(uuid), &format!("Updated <white>{item}</white><dark_gray>:</dark_gray> <gray>{res}.</gray>"));
             Ok(())
         }
         brush::BrushCommand::Range(dist) => {
@@ -1386,7 +1395,7 @@ fn cmd_brush(uuid: &str, args: &[String]) -> Result<(), String> {
                 }
                 None => Err(format!("No brush bound to {item}. Bind one first with //brush.")),
             })?;
-            reply(Some(uuid), &format!("Updated {item}: {res}."));
+            reply(Some(uuid), &format!("Updated <white>{item}</white><dark_gray>:</dark_gray> <gray>{res}.</gray>"));
             Ok(())
         }
     }
@@ -1396,7 +1405,7 @@ fn cmd_history(uuid: &str, forward: bool) -> Result<(), String> {
     require_any(uuid, if forward { NODES_REDO } else { NODES_UNDO })?;
     let (_, world) = here(uuid)?;
     submit(uuid, &world, if forward { RegionOp::Redo } else { RegionOp::Undo })?;
-    reply(Some(uuid), if forward { "Redoing..." } else { "Undoing..." });
+    reply(Some(uuid), if forward { "<gray>Redoing...</gray>" } else { "<gray>Undoing...</gray>" });
     Ok(())
 }
 
@@ -1412,7 +1421,7 @@ fn cmd_cancel(uuid: &str) -> Result<(), String> {
     if cancelled == 0 {
         return Err("No active region jobs to cancel.".into());
     }
-    reply(Some(uuid), &format!("Cancelled {cancelled} region job(s)."));
+    reply(Some(uuid), &format!("<yellow>Cancelled</yellow> <white>{cancelled}</white> <yellow>region job(s).</yellow>"));
     Ok(())
 }
 
@@ -1436,7 +1445,7 @@ fn schem_save(uuid: &str, name: &str) -> Result<(), String> {
     reply(
         Some(uuid),
         &format!(
-            "Saved schematic '{name}' ({}x{}x{}, {} bytes).",
+            "Saved schematic <white>'{name}'</white> <gray>(</gray><white>{}x{}x{}</white><gray>, </gray><white>{}</white> <gray>bytes).</gray>",
             clip.width,
             clip.height,
             clip.length,
@@ -1453,7 +1462,7 @@ fn schem_load(uuid: &str, name: &str) -> Result<(), String> {
     let clip = schem::decode(&bytes, config().max_blocks)?;
     let (w, h, l) = (clip.width, clip.height, clip.length);
     region_jobs::set_clipboard(uuid, &clip)?;
-    reply(Some(uuid), &format!("Loaded schematic '{name}' ({w}x{h}x{l}) into the clipboard."));
+    reply(Some(uuid), &format!("Loaded schematic <white>'{name}'</white> <gray>(</gray><white>{w}x{h}x{l}</white><gray>) into the clipboard.</gray>"));
     Ok(())
 }
 
@@ -1461,9 +1470,9 @@ fn schem_list(uuid: &str) -> Result<(), String> {
     require(uuid, NODE_SCHEM_LIST)?;
     let names = schem::names(storage::list_files(schem::DIR));
     let text = if names.is_empty() {
-        "No schematics saved.".to_string()
+        "<yellow>No schematics saved.</yellow>".to_string()
     } else {
-        format!("Schematics: {}", names.join(", "))
+        format!("Schematics<dark_gray>:</dark_gray> <white>{}</white>", names.join(", "))
     };
     reply(Some(uuid), &text);
     Ok(())
@@ -1475,11 +1484,12 @@ fn schem_delete(uuid: &str, name: &str) -> Result<(), String> {
     if !storage::remove_file(&path) {
         return Err(format!("No schematic named '{name}'."));
     }
-    reply(Some(uuid), &format!("Deleted schematic '{name}'."));
+    reply(Some(uuid), &format!("Deleted schematic <white>'{name}'</white><light_purple>.</light_purple>"));
     Ok(())
 }
 
 /// The message a finished (or cancelled) job sends its owner.
+#[cfg(test)]
 fn finished_message(kind: JobKind, changed: u64, cancelled: bool) -> String {
     let text = match kind {
         JobKind::Fill | JobKind::SetBlocks => format!("Set: {changed} block(s) changed."),
@@ -1491,6 +1501,19 @@ fn finished_message(kind: JobKind, changed: u64, cancelled: bool) -> String {
         JobKind::Redo => format!("Redone: {changed} block(s) changed."),
     };
     if cancelled { format!("Cancelled. {text}") } else { text }
+}
+
+fn finished_message_styled(kind: JobKind, changed: u64, cancelled: bool) -> String {
+    let text = match kind {
+        JobKind::Fill | JobKind::SetBlocks => format!("Set<dark_gray>:</dark_gray> <white>{changed}</white> <gray>block(s) changed.</gray>"),
+        JobKind::Replace => format!("Replaced<dark_gray>:</dark_gray> <white>{changed}</white> <gray>block(s) changed.</gray>"),
+        JobKind::Copy => format!("Copied <white>{changed}</white> <gray>block(s).</gray>"),
+        JobKind::Cut => format!("Cut <white>{changed}</white> <gray>block(s).</gray>"),
+        JobKind::Paste => format!("Pasted<dark_gray>:</dark_gray> <white>{changed}</white> <gray>block(s) changed.</gray>"),
+        JobKind::Undo => format!("Undone<dark_gray>:</dark_gray> <white>{changed}</white> <gray>block(s) changed.</gray>"),
+        JobKind::Redo => format!("Redone<dark_gray>:</dark_gray> <white>{changed}</white> <gray>block(s) changed.</gray>"),
+    };
+    if cancelled { format!("<yellow>Cancelled.</yellow> {text}") } else { text }
 }
 
 /// Whether the selection wand intercepts clicks in `game_mode`. Only Creative
@@ -1568,7 +1591,7 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     };
     let Some(target) = target else {
         e.cancelled = true;
-        reply(Some(&uuid), "No block in sight.");
+        reply(Some(&uuid), "<red>No block in sight.</red>");
         return;
     };
     let center = Pos { x: target.x, y: target.y, z: target.z };
@@ -1578,7 +1601,7 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     e.cancelled = true;
     if let brush::BrushShape::Clipboard { skip_air, use_origin } = b.shape {
         let Some(clip) = region_jobs::get_clipboard(&uuid) else {
-            reply(Some(&uuid), NOTHING_COPIED);
+            reply_err(Some(&uuid), NOTHING_COPIED);
             return;
         };
         if let Some(mask) = &b.mask {
@@ -1588,7 +1611,7 @@ fn brush_click(e: &mut PlayerInteractEvent) {
                     let wit_positions: Vec<_> = candidates.iter().map(|(p, _)| p.wit()).collect();
                     let states = world::get_blocks(&world, &wit_positions);
                     if let Err(err) = region::validate_read_states(&states, candidates.len()) {
-                        reply(Some(&uuid), &err);
+                        reply_err(Some(&uuid), &err);
                         return;
                     }
                     let blocks: Vec<_> = candidates
@@ -1598,17 +1621,17 @@ fn brush_click(e: &mut PlayerInteractEvent) {
                         .map(|((pos, state), _)| (pos.wit(), state))
                         .collect();
                     if blocks.is_empty() {
-                        reply(Some(&uuid), "No blocks matched the brush mask.");
+                        reply(Some(&uuid), "<yellow>No blocks matched the brush mask.</yellow>");
                     } else if let Err(err) = submit(&uuid, &world, RegionOp::SetBlocks(blocks)) {
-                        reply(Some(&uuid), &err);
+                        reply_err(Some(&uuid), &err);
                     }
                 }
-                Err(err) => reply(Some(&uuid), &err),
+                Err(err) => reply_err(Some(&uuid), &err),
             }
         } else {
             let at = brush::clipboard_paste_at(center, &clip, use_origin);
             if let Err(err) = submit(&uuid, &world, RegionOp::Paste(PasteOp { at: at.wit(), skip_air })) {
-                reply(Some(&uuid), &err);
+                reply_err(Some(&uuid), &err);
             }
         }
         return;
@@ -1692,24 +1715,24 @@ fn brush_click(e: &mut PlayerInteractEvent) {
     match blocks {
         Ok(blocks) if blocks.is_empty() => {
             let msg = match b.shape {
-                brush::BrushShape::Smooth { .. } => "Area is already smooth.",
-                brush::BrushShape::Gravity { .. } => "No blocks needed settling.",
-                _ => "No blocks matched the brush mask.",
+                brush::BrushShape::Smooth { .. } => "<yellow>Area is already smooth.</yellow>",
+                brush::BrushShape::Gravity { .. } => "<yellow>No blocks needed settling.</yellow>",
+                _ => "<yellow>No blocks matched the brush mask.</yellow>",
             };
             reply(Some(&uuid), msg);
         }
         Ok(blocks) => {
             if let Err(err) = submit(&uuid, &world, RegionOp::SetBlocks(blocks)) {
-                reply(Some(&uuid), &err);
+                reply_err(Some(&uuid), &err);
             }
         }
-        Err(err) => reply(Some(&uuid), &err),
+        Err(err) => reply_err(Some(&uuid), &err),
     }
 }
 
 fn job_finished(e: &RegionJobFinishedEvent) {
     forget_job(&e.owner, e.job_id);
-    reply(Some(&e.owner), &finished_message(e.kind, e.changed, e.cancelled));
+    reply(Some(&e.owner), &finished_message_styled(e.kind, e.changed, e.cancelled));
 }
 
 const DIRECTIONS: &[&str] = &["north", "south", "east", "west", "up", "down"];
@@ -1828,7 +1851,7 @@ impl Guest for Builder {
             },
         };
         if let Err(message) = result {
-            reply(sender.player.as_deref(), &message);
+            reply_err(sender.player.as_deref(), &message);
         }
         true
     }
